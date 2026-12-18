@@ -306,6 +306,13 @@ public class PreflightQcService {
 
     private static String csv(String v) {
         if (v == null) return "";
+        // 公式注入防护：Excel/WPS 会把以 = + - @（或制表符/回车）开头的
+        // 单元格当公式执行，引号包裹挡不住。文件名等外部字段可被构造，
+        // 故对这类字段前置单引号中和（OWASP CSV Injection 建议做法）。
+        String stripped = v.replaceFirst("^[ \\t\\r\\n]+", "");
+        if (!stripped.isEmpty() && "=+-@\\t\\r".indexOf(stripped.charAt(0)) >= 0) {
+            v = "'" + v;
+        }
         return "\"" + v.replace("\"", "\"\"") + "\"";
     }
 
@@ -351,33 +358,90 @@ public class PreflightQcService {
     }
 
     private void inspectImage(File f, FileResult r) {
-        BufferedImage img;
-        try {
-            img = ImageIO.read(f);
-        } catch (Exception e) {
-            img = null;
-        }
-        if (img == null) {
-            r.getChecks().add(new CheckItem("完整性", "FAIL", "-", "图片无法解码，疑似损坏（TIFF/WebP 需确认解码器）"));
-            return;
-        }
-        r.getChecks().add(new CheckItem("完整性", "PASS", img.getWidth() + "x" + img.getHeight(), ""));
-        Double dpi = readDpiMetadata(f);
-        if (dpi != null && dpi > 0) {
-            r.getChecks().add(dpiCheck(dpi, "元数据"));
-        } else {
-            // 无 DPI 元数据时按 A4 长边 297mm 估算，仅作参考
-            double est = Math.max(img.getWidth(), img.getHeight()) / (297.0 / 25.4);
-            CheckItem c = dpiCheck(est, "按A4估算");
-            if ("PASS".equals(c.getStatus())) {
-                c.setStatus("WARN");
-                c.setMessage("无 DPI 元数据，按 A4 估算达标，请人工确认扫描分辨率");
-            } else {
-                c.setMessage(c.getMessage() + "（无 DPI 元数据，按 A4 估算）");
+        // 多帧图片（多页 TIFF 等）逐帧检测：ImageIO.read 只解第一帧，
+        // 后续帧的低分辨率/空白/模糊会漏检。帧数上限与 PDF 逐页一致。
+        try (ImageInputStream iis = ImageIO.createImageInputStream(f)) {
+            Iterator<ImageReader> readers = iis == null ? null : ImageIO.getImageReaders(iis);
+            if (readers == null || !readers.hasNext()) {
+                r.getChecks().add(new CheckItem("完整性", "FAIL", "-",
+                        "图片无法解码，疑似损坏（TIFF/WebP 需确认解码器）"));
+                return;
             }
-            r.getChecks().add(c);
+            ImageReader reader = readers.next();
+            try {
+                reader.setInput(iis);
+                int frames;
+                try {
+                    frames = reader.getNumImages(true);
+                } catch (Exception e) {
+                    frames = 1;
+                }
+                if (frames <= 0) frames = 1;
+                int checked = Math.min(frames, props.getMaxPagesPerPdf());
+                if (frames > 1) {
+                    r.setPageCount(frames);
+                }
+                boolean anyDecoded = false;
+                for (int i = 0; i < checked; i++) {
+                    String label = frames > 1 ? "第" + (i + 1) + "帧" : "";
+                    BufferedImage img;
+                    try {
+                        img = reader.read(i);
+                    } catch (Exception e) {
+                        img = null;
+                    }
+                    if (img == null) {
+                        r.getChecks().add(new CheckItem(
+                                (label.isEmpty() ? "" : label + " ") + "完整性", "FAIL", "-",
+                                "该帧无法解码，疑似损坏"));
+                        continue;
+                    }
+                    anyDecoded = true;
+                    if (i == 0) {
+                        r.getChecks().add(new CheckItem("完整性", "PASS",
+                                img.getWidth() + "x" + img.getHeight()
+                                        + (frames > 1 ? "，共 " + frames + " 帧" : ""), ""));
+                    }
+                    Double dpi = readDpiMetadata(f, i);
+                    CheckItem dpiItem;
+                    if (dpi != null && dpi > 0) {
+                        dpiItem = dpiCheck(dpi, "元数据");
+                    } else {
+                        // 无 DPI 元数据时按 A4 长边 297mm 估算，仅作参考
+                        double est = Math.max(img.getWidth(), img.getHeight()) / (297.0 / 25.4);
+                        dpiItem = dpiCheck(est, "按A4估算");
+                        if ("PASS".equals(dpiItem.getStatus())) {
+                            dpiItem.setStatus("WARN");
+                            dpiItem.setMessage("无 DPI 元数据，按 A4 估算达标，请人工确认扫描分辨率");
+                        } else {
+                            dpiItem.setMessage(dpiItem.getMessage() + "（无 DPI 元数据，按 A4 估算）");
+                        }
+                    }
+                    if (!label.isEmpty()) {
+                        dpiItem.setName(label + " " + dpiItem.getName());
+                    }
+                    // 多帧时只记录非 PASS 的分辨率项，避免报告膨胀
+                    if (frames == 1 || !"PASS".equals(dpiItem.getStatus())) {
+                        r.getChecks().add(dpiItem);
+                    }
+                    pageQualityChecks(img, label, r);
+                    img.flush();
+                }
+                if (!anyDecoded && checked > 0 && r.getChecks().stream()
+                        .noneMatch(c -> c.getName().contains("完整性"))) {
+                    r.getChecks().add(new CheckItem("完整性", "FAIL", "-", "图片无法解码，疑似损坏"));
+                }
+                if (frames > checked) {
+                    r.getChecks().add(new CheckItem("逐帧检测范围", "WARN",
+                            "前 " + checked + "/" + frames + " 帧", "超出逐帧检测上限，其余帧未检"));
+                }
+            } finally {
+                reader.dispose();
+            }
+        } catch (IOException e) {
+            r.getChecks().add(new CheckItem("完整性", "FAIL", "-",
+                    "图片读取失败: " + e.getMessage()));
         }
-        pageQualityChecks(img, "", r);
     }
 
     private CheckItem dpiCheck(double dpi, String source) {
@@ -611,7 +675,7 @@ public class PreflightQcService {
     }
 
     /** 读 PNG pHYs / JPEG JFIF 密度等标准元数据中的 DPI。 */
-    static Double readDpiMetadata(File f) {
+    static Double readDpiMetadata(File f, int imageIndex) {
         try (ImageInputStream iis = ImageIO.createImageInputStream(f)) {
             if (iis == null) return null;
             Iterator<ImageReader> readers = ImageIO.getImageReaders(iis);
@@ -619,7 +683,7 @@ public class PreflightQcService {
             ImageReader reader = readers.next();
             try {
                 reader.setInput(iis);
-                IIOMetadata meta = reader.getImageMetadata(0);
+                IIOMetadata meta = reader.getImageMetadata(imageIndex);
                 if (meta == null) return null;
                 Node root = meta.getAsTree("javax_imageio_1.0");
                 NodeList dims = findNodes(root, "HorizontalPixelSize");
