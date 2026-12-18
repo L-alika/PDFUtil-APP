@@ -87,6 +87,9 @@ export async function renderDocx(blob, container) {
   if (!sections.length) throw new Error('文档没有可预览的页面')
   const width = Math.ceil(pages.scrollWidth) + 2
   const height = Math.ceil(pages.getBoundingClientRect().height)
+  // 未缩放原始页高（此时 zoom 未应用）；整页缩放必须用它，
+  // 用已缩放高度迭代 s'=min(F,H/s) 会在两个比例间振荡
+  const pageHeight = sections[0]?.getBoundingClientRect().height || height
   let scale = 1
   let currentPage = 1
   const scrollArea = (() => {
@@ -95,17 +98,29 @@ export async function renderDocx(blob, container) {
     }
     return container.parentElement
   })()
+  let rafPending = false
+  let lastDims = ''
   const updateSize = () => {
-    if (disposed) return
-    const availableWidth = Math.max(1, container.clientWidth - 4)
-    const fitWidth = availableWidth / width
-    const pageHeight = sections[0]?.getBoundingClientRect().height || height
-    scale = mode.value === 'width' ? fitWidth : mode.value === 'page'
-      ? Math.min(fitWidth, Math.max(100, scrollArea.clientHeight - toolbar.offsetHeight - 40) / pageHeight)
-      : Number(mode.value) / 100
-    pages.style.zoom = scale
-    frame.style.width = `${Math.ceil(width * scale)}px`
-    frame.style.height = `${Math.ceil(height * scale)}px`
+    if (disposed || rafPending) return
+    rafPending = true
+    requestAnimationFrame(() => {
+      rafPending = false
+      if (disposed) return
+      const dims = `${container.clientWidth}x${scrollArea.clientHeight}x${mode.value}`
+      if (dims === lastDims) return
+      lastDims = dims
+      const availableWidth = Math.max(1, container.clientWidth - 4)
+      const fitWidth = availableWidth / width
+      const next = mode.value === 'width' ? fitWidth : mode.value === 'page'
+        ? Math.min(fitWidth, Math.max(100, scrollArea.clientHeight - toolbar.offsetHeight - 40) / pageHeight)
+        : Number(mode.value) / 100
+      // 滞后：变化小于 0.1% 不重排，避免 observer 自触发循环
+      if (Math.abs(next - scale) < 0.001 && frame.style.height) return
+      scale = next
+      pages.style.zoom = scale
+      frame.style.width = `${Math.ceil(width * scale)}px`
+      frame.style.height = `${Math.ceil(height * scale)}px`
+    })
   }
   const showPage = (value) => {
     currentPage = Math.min(sections.length, Math.max(1, Math.trunc(Number(value)) || 1))

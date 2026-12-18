@@ -540,19 +540,7 @@ public class DualLayerPdfConverter {
 
                 log.info("原始图片尺寸: {}x{} 像素", imageWidth, imageHeight);
 
-                // 【可配置】检查是否强制指定图片DPI
-                String forcedDpi = System.getProperty("image.force.dpi");
-                if (forcedDpi != null && !forcedDpi.isEmpty()) {
-                    try {
-                        sourceDpi = Float.parseFloat(forcedDpi);
-                        log.info("使用强制指定的图片DPI: {} (通过 -Dimage.force.dpi={})", sourceDpi, forcedDpi);
-                    } catch (NumberFormatException e) {
-                        log.warn("无效的强制DPI值: {}，将自动检测", forcedDpi);
-                        sourceDpi = detectImageDpi(inputPath, imageWidth, imageHeight);
-                    }
-                } else {
-                    sourceDpi = detectImageDpi(inputPath, imageWidth, imageHeight);
-                }
+                sourceDpi = resolveSourceDpi(inputPath, imageWidth, imageHeight);
             } else if (isPdfFile(inputPath)) {
                 pdfInput = true;
                 // PDF需要先转换为图片 - 使用自适应DPI和无损PNG（质量与性能平衡）
@@ -1540,6 +1528,32 @@ public class DualLayerPdfConverter {
     }
 
     /**
+     * 解析源图片 DPI：image.force.dpi 未设置/为空/auto/0 时自动检测
+     * （元数据优先，无则按尺寸推断）；显式合法值（72–600）用配置；
+     * 负数/NaN/Infinity/超范围/非数字回退自动检测，避免生成坏 PDF。
+     */
+    public static float resolveSourceDpi(String imagePath, int imageWidth, int imageHeight) {
+        String forced = System.getProperty("image.force.dpi");
+        if (forced != null && !forced.trim().isEmpty()
+                && !"auto".equalsIgnoreCase(forced.trim())) {
+            try {
+                float dpi = Float.parseFloat(forced.trim());
+                if (dpi == 0f) {
+                    // 0 表示不强制，走自动检测
+                } else if (Float.isFinite(dpi) && dpi >= 72 && dpi <= 600) {
+                    log.info("使用强制指定的图片DPI: {}", dpi);
+                    return dpi;
+                } else {
+                    log.warn("强制DPI {} 超出合法范围 72-600，将自动检测", forced);
+                }
+            } catch (NumberFormatException e) {
+                log.warn("无效的强制DPI值: {}，将自动检测", forced);
+            }
+        }
+        return detectImageDpi(imagePath, imageWidth, imageHeight);
+    }
+
+    /**
      * 【新增】自动检测图片的 DPI
      *
      * 使用 Python PIL 库检测 DPI（更准确可靠）
@@ -1595,7 +1609,7 @@ public class DualLayerPdfConverter {
                 if (!result.isEmpty() && !result.equals("0")) {
                     try {
                         float dpi = Float.parseFloat(result);
-                        if (dpi >= 72 && dpi <= 2400) {
+                        if (dpi >= 72 && dpi <= 600) {
                             log.info("检测到图片DPI: {} ({})", dpi, imagePath);
                             return dpi;
                         } else if (dpi > 0) {
