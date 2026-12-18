@@ -16,6 +16,11 @@ pdfutil:
     # 本地文档接口鉴权令牌：通过环境变量 PDFUTIL_LOCAL_TOKEN 注入，无默认值。
     # 设置后，文档接口调用方需携带该令牌；请使用随机强令牌，切勿写入仓库。
     local-token: ${PDFUTIL_LOCAL_TOKEN:}
+  # 授权配置：新版授权码为 ECDSA 签名，公钥由发码方生成密钥对后注入（X.509 Base64），
+  # 切勿把私钥写入配置/仓库。legacy-enabled 为旧版 AES 码过渡开关，存量换发后应关闭。
+  license:
+    public-key: ${PDFUTIL_LICENSE_PUBLIC_KEY:}
+    legacy-enabled: ${PDFUTIL_LICENSE_LEGACY_ENABLED:true}
   # PDF转换配置
   pdf:
     dataDir: ${user.home}/.pdfutil/data

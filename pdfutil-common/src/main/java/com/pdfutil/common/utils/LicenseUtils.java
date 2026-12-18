@@ -4,6 +4,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.crypto.Cipher;
+import java.security.KeyFactory;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.Signature;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.security.spec.X509EncodedKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.*;
 import java.net.NetworkInterface;
@@ -29,7 +35,9 @@ public class LicenseUtils {
 
     private static final Logger log = LoggerFactory.getLogger(LicenseUtils.class);
 
-    // AES加密密钥（16位）- 生产环境请修改为自定义密钥
+    // 旧版 AES 密钥：已随公开仓库泄露，任何人可据此伪造旧版授权码。
+    // 仅为过渡期校验存量旧码保留（pdfutil.license.legacy-enabled 开关控制），
+    // 存量用户换发新码后应关闭开关并删除本常量。切勿再用它签发新码。
     private static final String SECRET_KEY = "PdfUtil2025@Key!";
 
     // 授权文件名称
@@ -182,25 +190,78 @@ public class LicenseUtils {
      * @param expireDays 授权有效期（天数，0表示永久）
      * @return 授权码
      */
+    /** 新版授权码前缀：V2.<base64url载荷>.<base64url ECDSA签名> */
+    public static final String V2_PREFIX = "V2.";
+
+    private static String config(String sysProp, String envVar) {
+        String v = System.getProperty(sysProp);
+        if (v == null || v.trim().isEmpty()) v = System.getenv(envVar);
+        return v == null ? null : v.trim();
+    }
+
+    /** 旧版 AES 码过渡开关，默认开；关后旧码一律拒绝。 */
+    public static boolean isLegacyEnabled() {
+        String v = config("pdfutil.license.legacy-enabled", "PDFUTIL_LICENSE_LEGACY_ENABLED");
+        return v == null || !"false".equalsIgnoreCase(v);
+    }
+
+    /**
+     * 生成新版签名授权码（管理员使用）。私钥仅应存在于发码方环境，
+     * 通过系统属性 pdfutil.license.private-key 或环境变量
+     * PDFUTIL_LICENSE_PRIVATE_KEY 注入（PKCS8 Base64），切勿写入仓库或客户端。
+     */
     public static String generateLicenseCode(String macAddress, int expireDays) {
+        String privateKey = config("pdfutil.license.private-key", "PDFUTIL_LICENSE_PRIVATE_KEY");
+        if (privateKey == null || privateKey.isEmpty()) {
+            throw new IllegalStateException("未配置签发私钥 PDFUTIL_LICENSE_PRIVATE_KEY，"
+                    + "请用 tools/license-generator 离线工具发码");
+        }
+        return generateLicenseCode(macAddress, expireDays, privateKey);
+    }
+
+    public static String generateLicenseCode(String macAddress, int expireDays, String privateKeyBase64) {
         try {
             LicenseInfo info = new LicenseInfo();
             info.setMacAddress(macAddress.toUpperCase().trim());
             info.setBindDate(System.currentTimeMillis());
             info.setExpireDate(expireDays > 0 ?
                 System.currentTimeMillis() + (expireDays * 24L * 60 * 60 * 1000) : 0);
-
-            // 序列化并加密
-            String json = toJson(info);
-            String encrypted = encrypt(json);
-
-            // 格式化授权码（每4个字符加横线，便于输入）
-            return formatLicenseCode(encrypted);
-
+            info.setVersion(2);
+            byte[] payload = toJson(info).getBytes(StandardCharsets.UTF_8);
+            PrivateKey key = KeyFactory.getInstance("EC")
+                    .generatePrivate(new PKCS8EncodedKeySpec(Base64.getDecoder().decode(privateKeyBase64.trim())));
+            Signature signer = Signature.getInstance("SHA256withECDSA");
+            signer.initSign(key);
+            signer.update(payload);
+            Base64.Encoder enc = Base64.getUrlEncoder().withoutPadding();
+            return V2_PREFIX + enc.encodeToString(payload) + "." + enc.encodeToString(signer.sign());
         } catch (Exception e) {
             log.error("生成授权码失败", e);
             throw new RuntimeException("生成授权码失败: " + e.getMessage());
         }
+    }
+
+    /** 校验新版签名码：公钥经 pdfutil.license.public-key / PDFUTIL_LICENSE_PUBLIC_KEY 注入（X.509 Base64）。 */
+    private static LicenseInfo verifyV2(String code) throws Exception {
+        String[] parts = code.substring(V2_PREFIX.length()).split("\\.");
+        if (parts.length != 2) throw new IllegalArgumentException("授权码格式不正确");
+        String publicKey = config("pdfutil.license.public-key", "PDFUTIL_LICENSE_PUBLIC_KEY");
+        if (publicKey == null || publicKey.isEmpty()) {
+            throw new IllegalStateException("未配置授权公钥 PDFUTIL_LICENSE_PUBLIC_KEY，无法校验新版授权码");
+        }
+        byte[] payload = Base64.getUrlDecoder().decode(parts[0]);
+        byte[] signature = Base64.getUrlDecoder().decode(parts[1]);
+        PublicKey key = KeyFactory.getInstance("EC")
+                .generatePublic(new X509EncodedKeySpec(Base64.getDecoder().decode(publicKey)));
+        Signature verifier = Signature.getInstance("SHA256withECDSA");
+        verifier.initVerify(key);
+        verifier.update(payload);
+        if (!verifier.verify(signature)) throw new SecurityException("授权码签名无效");
+        LicenseInfo info = fromJson(new String(payload, StandardCharsets.UTF_8));
+        if (info.getVersion() != 2 || info.getMacAddress() == null) {
+            throw new IllegalArgumentException("授权码载荷不正确");
+        }
+        return info;
     }
 
     /**
@@ -215,12 +276,18 @@ public class LicenseUtils {
         }
 
         try {
-            // 去除格式化字符
-            String encrypted = unformatLicenseCode(licenseCode);
-
-            // 解密
-            String json = decrypt(encrypted);
-            LicenseInfo info = fromJson(json);
+            String code = unformatLicenseCode(licenseCode);
+            LicenseInfo info;
+            if (code.startsWith(V2_PREFIX)) {
+                info = verifyV2(code);
+            } else {
+                if (!isLegacyEnabled()) {
+                    return LicenseResult.error("旧版授权码已停用，请联系管理员换发新版授权码");
+                }
+                log.warn("使用旧版 AES 授权码校验（密钥已公开、可被伪造），请尽快换发新版签名授权码并关闭 legacy 开关");
+                info = fromJson(decrypt(code));
+                info.setVersion(1);
+            }
 
             // 检查是否过期
             if (info.getExpireDate() > 0 && System.currentTimeMillis() > info.getExpireDate()) {
@@ -256,6 +323,8 @@ public class LicenseUtils {
 
             return LicenseResult.success(info);
 
+        } catch (IllegalStateException e) {
+            return LicenseResult.error(e.getMessage());
         } catch (Exception e) {
             log.error("验证授权码失败", e);
             return LicenseResult.error("授权码无效或已损坏");
@@ -371,7 +440,8 @@ public class LicenseUtils {
         return "{" +
             "\"macAddress\":\"" + info.getMacAddress() + "\"," +
             "\"bindDate\":" + info.getBindDate() + "," +
-            "\"expireDate\":" + info.getExpireDate() +
+            "\"expireDate\":" + info.getExpireDate() + "," +
+            "\"version\":" + info.getVersion() +
             "}";
     }
 
@@ -387,6 +457,9 @@ public class LicenseUtils {
                     String key = kv[0].trim();
                     String value = kv[1].trim();
                     switch (key) {
+                        case "version":
+                            info.setVersion(Integer.parseInt(value));
+                            break;
                         case "macAddress":
                             info.setMacAddress(value);
                             break;
@@ -411,12 +484,15 @@ public class LicenseUtils {
         private String macAddress;
         private long bindDate;
         private long expireDate;
+        private int version = 1;
 
         public String getMacAddress() { return macAddress; }
         public void setMacAddress(String macAddress) { this.macAddress = macAddress; }
         public long getBindDate() { return bindDate; }
         public void setBindDate(long bindDate) { this.bindDate = bindDate; }
         public long getExpireDate() { return expireDate; }
+        public int getVersion() { return version; }
+        public void setVersion(int version) { this.version = version; }
         public void setExpireDate(long expireDate) { this.expireDate = expireDate; }
 
         /**

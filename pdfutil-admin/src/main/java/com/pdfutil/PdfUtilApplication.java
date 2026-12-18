@@ -98,6 +98,14 @@ public class PdfUtilApplication {
         System.setProperty("ocrmypdf.path", ocrmypdfPath);
         System.setProperty("ocr.language", ocrmypdfLanguage);
 
+        // 授权配置转系统属性供 LicenseUtils 读取
+        String licensePublicKey = env.getProperty("pdfutil.license.public-key", "");
+        if (!licensePublicKey.trim().isEmpty()) {
+            System.setProperty("pdfutil.license.public-key", licensePublicKey.trim());
+        }
+        System.setProperty("pdfutil.license.legacy-enabled",
+                env.getProperty("pdfutil.license.legacy-enabled", "true"));
+
         // 设置DPI系统属性
         System.setProperty("pdf.adaptive.dpi", String.valueOf(adaptiveDpi));
         System.setProperty("pdf.extract.dpi", String.valueOf(extractDpi));

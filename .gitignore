@@ -167,3 +167,7 @@ nul
 ######################################################################
 electron-app/embedded/*
 !electron-app/embedded/.gitkeep
+
+# 授权签发私钥（绝不入库）
+tools/license-generator/license-private*.txt
+license-private*.txt
