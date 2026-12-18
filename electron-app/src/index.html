@@ -303,6 +303,10 @@ function renderQc() {
             <span class="material-symbols-outlined text-sm">construction</span>
             PDF 工具箱
         </button>
+        <button id="topTabSearch" class="flex-1 px-6 py-3 text-sm font-medium text-slate-500 hover:text-slate-700 border-b-2 border-transparent flex items-center justify-center gap-2">
+            <span class="material-symbols-outlined text-sm">search</span>
+            全文检索
+        </button>
     </div>
 
     <!-- Main Content -->
@@ -1128,6 +1132,21 @@ function renderQc() {
                 <div id="tbResult" class="text-sm text-slate-600"></div>
             </div>
         </div>
+
+        <!-- 全文检索区块 -->
+        <div id="searchSection" class="flex-1 flex flex-col overflow-hidden" style="display: none;">
+            <div class="flex-1 p-6 overflow-auto">
+                <h3 class="text-base font-bold text-slate-900 mb-1">全文检索</h3>
+                <p class="text-sm text-slate-500 mb-4">本地 Lucene 索引，支持空格 AND、OR、"引号短语"；存量文档搜不到时先重建索引。完整过滤在 Web 端检索页。</p>
+                <div class="flex gap-2 mb-3 flex-wrap items-center">
+                    <input id="ftKeyword" type="text" class="flex-1 border border-border rounded-xl px-3 py-2 text-sm" placeholder="输入关键词检索正文/题名/档号" />
+                    <input id="ftArchiveCode" type="text" class="w-36 border border-border rounded-xl px-3 py-2 text-sm" placeholder="档号包含" />
+                    <button id="ftSearchBtn" class="px-4 py-2 bg-primary hover:bg-primary-hover text-white font-semibold rounded-xl text-sm">检索</button>
+                    <button id="ftRebuildBtn" class="px-4 py-2 bg-white border border-border font-semibold rounded-xl text-sm">重建索引</button>
+                </div>
+                <div id="ftResult" class="text-sm text-slate-600"></div>
+            </div>
+        </div>
     </main>
 
     <!-- 转换中遮罩层 -->
@@ -1216,6 +1235,8 @@ function renderQc() {
         const metaSection = document.getElementById('metaSection');
         const topTabToolbox = document.getElementById('topTabToolbox');
         const toolboxSection = document.getElementById('toolboxSection');
+        const topTabSearch = document.getElementById('topTabSearch');
+        const searchSection = document.getElementById('searchSection');
         const archiveMetadataPanel = document.getElementById('archiveMetadataPanel');
         const archiveFileList = document.getElementById('archiveFileList');
         const addArchiveFilesBtn = document.getElementById('addArchiveFilesBtn');
@@ -1514,6 +1535,10 @@ function renderQc() {
             topTabProof.addEventListener('click', () => switchTopTab('proof'));
             topTabMeta.addEventListener('click', () => switchTopTab('meta'));
             topTabToolbox.addEventListener('click', () => switchTopTab('toolbox'));
+            topTabSearch.addEventListener('click', () => switchTopTab('search'));
+            document.getElementById('ftSearchBtn').addEventListener('click', runFulltextSearch);
+            document.getElementById('ftRebuildBtn').addEventListener('click', rebuildFulltextIndex);
+            document.getElementById('ftKeyword').addEventListener('keyup', (e) => { if (e.key === 'Enter') runFulltextSearch(); });
             document.getElementById('tbRunBtn').addEventListener('click', runToolbox);
         }
 
@@ -1523,7 +1548,7 @@ function renderQc() {
             const topTabBar = document.getElementById('topTabBar');
 
             // 重置所有标签样式
-            [topTabPdf, topTabCopy, topTabStats, topTabArchive, topTabTasks, topTabQc, topTabProof, topTabMeta, topTabToolbox].forEach(el => {
+            [topTabPdf, topTabCopy, topTabStats, topTabArchive, topTabTasks, topTabQc, topTabProof, topTabMeta, topTabToolbox, topTabSearch].forEach(el => {
                 el.classList.remove('text-primary', 'border-primary', 'bg-white');
                 el.classList.add('text-slate-500', 'border-transparent');
             });
@@ -1539,6 +1564,7 @@ function renderQc() {
             proofSection.style.display = 'none';
             metaSection.style.display = 'none';
             toolboxSection.style.display = 'none';
+            searchSection.style.display = 'none';
             if (archiveMetadataPanel) archiveMetadataPanel.classList.add('hidden');
 
             if (tab === 'pdf') {
@@ -1603,6 +1629,12 @@ function renderQc() {
                 toolboxSection.style.display = '';
                 if (settingsPanel) settingsPanel.style.display = 'none';
                 if (topTabBar) topTabBar.classList.add('right-0');
+            } else if (tab === 'search') {
+                topTabSearch.classList.add('text-primary', 'border-primary', 'bg-white');
+                topTabSearch.classList.remove('text-slate-500', 'border-transparent');
+                searchSection.style.display = '';
+                if (settingsPanel) settingsPanel.style.display = 'none';
+                if (topTabBar) topTabBar.classList.add('right-0');
             }
         }
 
@@ -1628,6 +1660,46 @@ function renderQc() {
                 el.innerHTML = '<div class="mb-2">共 ' + d.total + ' 个，成功 ' + d.succeeded + '，失败 ' + d.failed + '</div>'
                     + d.results.map(r => '<div class="py-1 border-b border-border">' + qcEsc(r.fileName) + '：'
                     + (r.success ? '<span class="text-green-600">成功</span> ' + qcEsc(r.outputPath || '') : '<span class="text-red-600">失败</span> ' + qcEsc(r.message || '')) + '</div>').join('');
+            } catch (e) { el.textContent = e.message; }
+        }
+
+        async function runFulltextSearch() {
+            const kw = document.getElementById('ftKeyword').value.trim();
+            const ac = document.getElementById('ftArchiveCode').value.trim();
+            const el = document.getElementById('ftResult');
+            if (!kw && !ac) { el.textContent = '请输入关键词或档号'; return; }
+            el.textContent = '检索中…';
+            try {
+                const headers = await qcHeaders();
+                const res = await fetch(API_BASE + '/api/server/doc/search', { method: 'POST', headers,
+                    body: JSON.stringify({ keyword: kw, archiveCode: ac || undefined, pageNum: 1, pageSize: 50 }) });
+                const json = await res.json();
+                if (json.code !== 200) throw new Error(json.msg || '检索失败');
+                const d = json.data || {};
+                const items = d.items || [];
+                el.innerHTML = '<div class="mb-2">共命中 ' + (d.total || 0) + ' 个文档</div>'
+                    + items.map(it => '<div class="py-2 border-b border-border"><div class="font-semibold text-slate-800">'
+                    + qcEsc(it.title || it.fileName || '') + ' <span class="text-slate-400 font-normal">' + qcEsc(it.archiveCode || '')
+                    + ' · 命中页 ' + qcEsc((it.hitPages || [it.pageNum || 1]).join(',')) + '</span></div>'
+                    + (it.snippets && it.snippets.length ? it.snippets.map(sn => '<div class="text-slate-600">第' + sn.pageNum + '页：' + sn.html + '</div>').join('')
+                        : '<div class="text-slate-600">' + (it.snippet || '') + '</div>') + '</div>').join('');
+            } catch (e) { el.textContent = e.message; }
+        }
+
+        async function rebuildFulltextIndex() {
+            const el = document.getElementById('ftResult');
+            el.textContent = '索引重建中…';
+            try {
+                const headers = await qcHeaders();
+                await fetch(API_BASE + '/api/server/doc/search/rebuild-index', { method: 'POST', headers });
+                const poll = async () => {
+                    const r = await fetch(API_BASE + '/api/server/doc/search/index-status', { headers: await qcHeaders() });
+                    const j = await r.json();
+                    const p = (j.data && j.data.progress) || {};
+                    if (j.data && j.data.rebuilding) { el.textContent = '已索引 ' + (p.done || 0) + '/' + (p.total || 0); setTimeout(poll, 1500); }
+                    else el.textContent = p.status === 'DONE' ? '索引完成 ' + (p.done || 0) + ' 个文档' : '索引状态未知';
+                };
+                poll();
             } catch (e) { el.textContent = e.message; }
         }
 

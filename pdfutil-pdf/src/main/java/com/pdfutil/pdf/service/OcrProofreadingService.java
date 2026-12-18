@@ -6,6 +6,9 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.pdfutil.common.storage.MinioStorageService;
 import com.pdfutil.pdf.dao.DocInfoDao;
+import com.pdfutil.pdf.dao.DocPageDao;
+import com.pdfutil.pdf.domain.DocPage;
+import com.pdfutil.pdf.search.LocalFulltextIndexService;
 import com.pdfutil.pdf.domain.DocInfo;
 import com.pdfutil.pdf.utils.HocrTextLayerAdder;
 import org.apache.pdfbox.pdmodel.PDDocument;
@@ -65,6 +68,42 @@ public class OcrProofreadingService {
 
     @Autowired
     private MinioStorageService minioStorageService;
+
+    @Autowired(required = false)
+    private DocPageDao docPageDao;
+
+    @Autowired(required = false)
+    private LocalFulltextIndexService localFulltextIndexService;
+
+    /** 校对保存后把逐页文本同步到分页表并更新全文索引，避免搜到旧文。 */
+    private void syncPagesAndIndex(String docId, ObjectNode stored) {
+        try {
+            if (docPageDao != null) {
+                java.util.List<DocPage> pages = new ArrayList<>();
+                for (JsonNode page : stored.path("pages")) {
+                    StringBuilder sb = new StringBuilder();
+                    for (JsonNode line : page.path("lines")) {
+                        if (sb.length() > 0) sb.append('\n');
+                        sb.append(line.path("text").asText(""));
+                    }
+                    DocPage dp = new DocPage();
+                    dp.setDocId(docId);
+                    dp.setPageNum(page.path("pageIndex").asInt(pages.size()) + 1);
+                    dp.setTextContent(sb.toString());
+                    dp.setIsOcr(true);
+                    dp.setCharCount(sb.length());
+                    pages.add(dp);
+                }
+                if (!pages.isEmpty()) {
+                    docPageDao.deleteByDocId(docId);
+                    docPageDao.batchInsert(pages);
+                }
+            }
+            if (localFulltextIndexService != null) localFulltextIndexService.indexDocument(docId);
+        } catch (Exception e) {
+            log.warn("校对后同步全文索引失败 docId={}: {}", docId, e.getMessage());
+        }
+    }
 
     /** 重新 OCR / 页面渲染 DPI，与双层 PDF extractDpi 默认一致。 */
     @Value("${pdfutil.pdf.proofreading.dpi:${pdfutil.pdf.extractDpi:200}}")
@@ -240,6 +279,7 @@ public class OcrProofreadingService {
         stored.put("updatedAt", LocalDateTime.now().toString());
         writeAtomically(sidecar, MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(stored));
         syncSidecarToStorage(resolved.bucket, resolved.objectName, sidecar);
+        syncPagesAndIndex(docId, stored);
         log.info("OCR 校对保存 docId={} 修改行数={}", docId, changed);
         return stored;
     }
