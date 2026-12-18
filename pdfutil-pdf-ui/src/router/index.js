@@ -38,6 +38,12 @@ const routes = [
         name: 'Search',
         component: () => import('@/views/pdf/Search.vue'),
         meta: { title: '全文检索' }
+      },
+      {
+        path: 'qc',
+        name: 'PreflightQc',
+        component: () => import('@/views/pdf/Qc.vue'),
+        meta: { title: '转换前质检' }
       }
     ]
   },
