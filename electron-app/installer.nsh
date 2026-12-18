@@ -7,6 +7,7 @@
 
 !macro customHeader
   !include "LogicLib.nsh"
+!ifndef BUILD_UNINSTALLER
 
   Var EmbeddedDir
   Var DeployDir
@@ -337,6 +338,7 @@
     Push "Python 依赖（deploy-package 离线包缺失）"
     Call PdfUtilMarkMissing
   FunctionEnd
+!endif
 !macroend
 
 !macro customInstall
