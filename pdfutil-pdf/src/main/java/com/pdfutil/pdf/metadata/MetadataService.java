@@ -197,10 +197,8 @@ public class MetadataService {
     }
 
     private Set<String> existingDocIds() {
-        Set<String> ids = new HashSet<>();
-        for (DocInfo d : docInfoDao.findList(null, null, null, null, "ALL", 1, 100000))
-            if (d.getId() != null) ids.add(d.getId());
-        return ids;
+        // 不走 findList 分页：超过上限的旧文档会被误判已删，元数据在列表/导出中静默丢失
+        return docInfoDao.findAllIds();
     }
 
     public DocMetadata saveRecord(String docId, SaveRecordRequest req) {
