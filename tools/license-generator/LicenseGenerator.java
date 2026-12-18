@@ -43,13 +43,21 @@ public class LicenseGenerator {
         int days;
         if (args.length >= 2) {
             mac = args[0];
-            days = Integer.parseInt(args[1]);
+            try {
+                days = Integer.parseInt(args[1]);
+            } catch (NumberFormatException e) {
+                System.err.println("错误: 天数必须是整数（0表示永久）");
+                System.exit(1);
+                return;
+            }
         } else {
             BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
             System.out.print("请输入设备MAC地址 (XX-XX-XX-XX-XX-XX): ");
-            mac = reader.readLine().trim();
+            String macLine = reader.readLine();
+            mac = macLine == null ? "" : macLine.trim();
             System.out.print("请输入授权有效期 (天数，0表示永久): ");
-            String d = reader.readLine().trim();
+            String dLine = reader.readLine();
+            String d = dLine == null ? "" : dLine.trim();
             days = d.isEmpty() ? 0 : Integer.parseInt(d);
         }
         if (!mac.matches("^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$")) {
@@ -57,7 +65,10 @@ public class LicenseGenerator {
             System.exit(1);
         }
         mac = mac.replace(":", "-").toUpperCase().trim();
-        if (days < 0) days = 0;
+        if (days < 0) {
+            System.err.println("错误: 天数不能为负数（0表示永久）");
+            System.exit(1);
+        }
         if (!Files.exists(PRIVATE_FILE)) {
             System.err.println("未找到私钥 " + PRIVATE_FILE + "，请先运行: java LicenseGenerator keygen");
             System.exit(1);
@@ -96,6 +107,12 @@ public class LicenseGenerator {
         KeyPair pair = gen.generateKeyPair();
         Files.write(PRIVATE_FILE, Base64.getEncoder().encodeToString(pair.getPrivate().getEncoded())
                 .getBytes(StandardCharsets.UTF_8));
+        try {
+            Files.setPosixFilePermissions(PRIVATE_FILE,
+                    java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+        } catch (Exception e) {
+            System.out.println("提示: 当前系统无法自动收紧私钥文件权限，请手动限制为仅本人可读。");
+        }
         String pub = Base64.getEncoder().encodeToString(pair.getPublic().getEncoded());
         Files.write(PUBLIC_FILE, pub.getBytes(StandardCharsets.UTF_8));
         System.out.println("密钥对已生成:");
