@@ -42,9 +42,14 @@ import java.util.concurrent.TimeUnit;
  * 执行：单线程队列逐个文件转换，复用 PdfConvertSimpleService.convertToDirectory，
  *       与现有目录批量转换共用输出路径规则；每个文件同时写一条 PdfConvertRecord，
  *       保持现有记录/日志页面可见。
- * 续跑语义：启动时 RUNNING/QUEUED 任务置 PAUSED，其中 RUNNING 文件重置 PENDING；
+ * 续跑语义：启动时 RUNNING/QUEUED 任务置 PAUSED；无论任务当时是
+ *       RUNNING/QUEUED/PAUSED/CANCELLED，其中 RUNNING 文件一律重置 PENDING
+ *       （暂停/取消只在文件边界生效，关闭应用时可能仍有文件在转换中）。
  *       继续执行只处理 PENDING 文件，已 SUCCESS 跳过，FAILED 需显式重试。
  * 暂停/取消在文件边界生效：正在转换的文件不中断，完成后停下。
+ * 持久化节流：文件级状态变化走 checkpoint（见 persistCheckpoint），任务级
+ *       状态变化（创建/暂停/继续/取消/重试/删除/完成）强制全量写；
+ *       崩溃最多丢失最近几个文件的完成状态，续跑时会重跑并覆盖产出。
  * 合并模式（merge/merge_ofd）暂不纳入任务中心，仍走 /api/pdf/convert-directory。
  */
 @Service
@@ -54,6 +59,11 @@ public class BatchTaskService {
 
     private static final String TASKS_FILE = "tasks.json";
     private static final int MAX_ERROR_LENGTH = 490;
+    /** checkpoint 节流：累计完成文件数与距上次写盘间隔同时达到才写，避免 N 文件 O(N²) 全量重写 */
+    private static final int CHECKPOINT_MIN_FILES = 10;
+    private static final long CHECKPOINT_MIN_INTERVAL_MS = 1000L;
+    /** 慢速转换时兜底：距上次写盘超过此时长也写，崩溃最多丢这段时间内的完成状态 */
+    private static final long CHECKPOINT_MAX_INTERVAL_MS = 10000L;
     private static final List<String> SUPPORTED_EXTS = Arrays.asList(
             ".pdf", ".jpg", ".jpeg", ".tif", ".tiff", ".png", ".bmp",
             ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".ofd");
@@ -74,6 +84,9 @@ public class BatchTaskService {
     private final Map<String, BatchTask> tasks = new ConcurrentHashMap<>();
     /** 正在执行循环的任务 id，避免同一任务被重复提交 */
     private final Map<String, Boolean> runningLoops = new ConcurrentHashMap<>();
+    /** 上次写盘时间与自上次写盘以来完成的文件数；仅在持有 lock 时访问（init 除外） */
+    private long lastPersistAt = 0L;
+    private int filesSincePersist = 0;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "BatchTask-Worker");
@@ -109,18 +122,33 @@ public class BatchTaskService {
         }
     }
 
-    /** 重启恢复：未完成任务暂停待续，处理中文件重置待处理（可能已产出半成品，续跑会覆盖） */
+    /**
+     * 重启恢复：未完成任务暂停待续，处理中文件重置待处理（可能已产出半成品，续跑会覆盖）。
+     * 暂停/取消只在文件边界生效，应用关闭时任务可能已是 PAUSED/CANCELLED
+     * 但仍有文件处于 RUNNING，因此文件项重置与任务状态无关，一律执行；
+     * 否则该文件永远 RUNNING，resumeTask 只认 PENDING 会拒绝续跑。
+     */
     private void recoverInterrupted(BatchTask task) {
-        if ("RUNNING".equals(task.getStatus()) || "QUEUED".equals(task.getStatus())) {
-            task.setStatus("PAUSED");
-            for (BatchTask.FileItem item : task.getFiles()) {
-                if ("RUNNING".equals(item.getStatus())) {
-                    item.setStatus("PENDING");
-                    item.setError(null);
-                }
+        int reset = 0;
+        for (BatchTask.FileItem item : task.getFiles()) {
+            if ("RUNNING".equals(item.getStatus())) {
+                item.setStatus("PENDING");
+                item.setError(null);
+                reset++;
             }
+        }
+        boolean unfinished = "RUNNING".equals(task.getStatus()) || "QUEUED".equals(task.getStatus());
+        // 已完成任务正常不应有 RUNNING 文件；若有，降回 PAUSED 以免 PENDING 文件无入口续跑
+        boolean completedWithReset = reset > 0
+                && ("COMPLETED".equals(task.getStatus())
+                        || "COMPLETED_WITH_FAILURES".equals(task.getStatus()));
+        if (unfinished || completedWithReset) {
+            task.setStatus("PAUSED");
+        }
+        if (unfinished || reset > 0) {
             task.setUpdatedAt(System.currentTimeMillis());
-            log.info("恢复未完成批量任务为待续状态: id={}, name={}", task.getId(), task.getName());
+            log.info("恢复未完成批量任务: id={}, name={}, status={}, 重置中断文件={}",
+                    task.getId(), task.getName(), task.getStatus(), reset);
         }
     }
 
@@ -134,6 +162,12 @@ public class BatchTaskService {
         } catch (InterruptedException e) {
             executor.shutdownNow();
             Thread.currentThread().interrupt();
+        }
+        // 正常关闭时刷盘，补齐 checkpoint 节流期间未落盘的文件状态
+        synchronized (lock) {
+            if (tasksFilePath != null) {
+                persist();
+            }
         }
     }
 
@@ -236,6 +270,11 @@ public class BatchTaskService {
             throw new IllegalArgumentException("任务不存在: " + id);
         }
         return task;
+    }
+
+    /** 按 id 查任务，不存在返回 null（供调用方区分任务中心任务与旧流程任务） */
+    public BatchTask findTask(String id) {
+        return id == null ? null : tasks.get(id);
     }
 
     public BatchTask pauseTask(String id) {
@@ -356,6 +395,8 @@ public class BatchTaskService {
             BatchTask.FileItem next = null;
             synchronized (lock) {
                 if ("PAUSED".equals(task.getStatus()) || "CANCELLED".equals(task.getStatus())) {
+                    // 停下前强制刷盘，补齐 checkpoint 节流期间未落盘的文件状态
+                    persist();
                     log.info("批量任务在文件边界停下: id={}, status={}", taskId, task.getStatus());
                     return;
                 }
@@ -375,7 +416,9 @@ public class BatchTaskService {
                 next.setStartedAt(System.currentTimeMillis());
                 next.setError(null);
                 touch(task);
-                persist();
+                // 不为 RUNNING 标记单独写盘：崩溃后该文件在磁盘上仍为 PENDING
+                // （或上次 checkpoint 的状态），重启恢复会续跑并覆盖半成品；
+                // 若暂停/取消后关闭应用，落盘的 RUNNING 也会被恢复逻辑重置。
             }
             convertOne(task, next);
         }
@@ -445,20 +488,28 @@ public class BatchTaskService {
             targetName.append(targetExt);
             String targetFileName = targetName.toString();
 
+            // 与现有目录转换一致：规则3/4/6/7 传目标文件名，其余由转换服务决定
+            String passTargetName = (folderCreateRule == 3 || folderCreateRule == 4
+                    || folderCreateRule == 6 || folderCreateRule == 7) ? targetFileName : null;
+            // 真实输出路径按转换服务同一份规则解析：规则1/2 时 actualOutputDir 只是
+            // 基础目录，convertToDirectory 还会按档号建子目录并按 pdfNameSource 命名，
+            // 不能用 actualOutputDir + targetFileName 拼记录路径。
+            // （split 逐页模式产出的是该路径的 _NNN 派生文件，记录基准路径为既有语义。）
+            String resolvedOutputPath = pdfConvertSimpleService.resolveOutputPath(
+                    file.getAbsolutePath(), actualOutputDir, file.getName(), task.getOutputMode(),
+                    task.getFilenamePrefix(), task.getFilenameSuffix(), folderCreateRule,
+                    task.getPdfNameSource(), passTargetName);
+
             record = new PdfConvertRecord();
             record.setSourceFileName(file.getName());
             record.setSourceFilePath(file.getAbsolutePath());
-            record.setTargetFileName(targetFileName);
-            record.setTargetFilePath(actualOutputDir + File.separator + targetFileName);
+            record.setTargetFileName(new File(resolvedOutputPath).getName());
+            record.setTargetFilePath(resolvedOutputPath);
             record.setConvertType(getConvertType(extension, targetExt));
             record.setStatus("1");
             record.setProgress(0);
             record.setCreateBy("desktop");
             pdfConvertRecordService.insertPdfConvertRecord(record);
-
-            // 与现有目录转换一致：规则3/4/6/7 传目标文件名，其余由转换服务决定
-            String passTargetName = (folderCreateRule == 3 || folderCreateRule == 4
-                    || folderCreateRule == 6 || folderCreateRule == 7) ? targetFileName : null;
             pdfConvertSimpleService.convertToDirectory(
                     file.getAbsolutePath(), actualOutputDir, file.getName(), task.getOutputMode(),
                     task.getFilenamePrefix(), task.getFilenameSuffix(), folderCreateRule,
@@ -478,7 +529,7 @@ public class BatchTaskService {
                 item.setFinishedAt(System.currentTimeMillis());
                 item.setDurationMs(duration);
                 touch(task);
-                persist();
+                persistCheckpoint();
             }
         } catch (Exception e) {
             log.error("批量任务文件转换失败: taskId={}, file={}", task.getId(), item.getPath(), e);
@@ -504,7 +555,7 @@ public class BatchTaskService {
                 item.setFinishedAt(System.currentTimeMillis());
                 item.setDurationMs(System.currentTimeMillis() - start);
                 touch(task);
-                persist();
+                persistCheckpoint();
             }
         }
     }
@@ -552,6 +603,24 @@ public class BatchTaskService {
         task.setUpdatedAt(System.currentTimeMillis());
     }
 
+    /**
+     * 文件完成后的节流 checkpoint：累计完成 CHECKPOINT_MIN_FILES 个文件且距上次
+     * 写盘至少 CHECKPOINT_MIN_INTERVAL_MS，或距上次写盘超过
+     * CHECKPOINT_MAX_INTERVAL_MS 时才全量写，避免每文件全量重写 tasks.json 的
+     * O(N²) 开销。未落盘的完成状态在崩溃后会丢失，续跑时重跑这些文件并覆盖
+     * 产出（转换本身幂等覆盖），最多丢最近几个文件状态。
+     * 任务级状态变化与任务结束/停下仍走 persist() 强制写。
+     * 调用方须持有 lock。
+     */
+    private void persistCheckpoint() {
+        filesSincePersist++;
+        long elapsed = System.currentTimeMillis() - lastPersistAt;
+        if ((filesSincePersist >= CHECKPOINT_MIN_FILES && elapsed >= CHECKPOINT_MIN_INTERVAL_MS)
+                || elapsed >= CHECKPOINT_MAX_INTERVAL_MS) {
+            persist();
+        }
+    }
+
     /** 原子写：临时文件 + 替换，与 JsonRecordStorage 一致。调用方须持有 lock（init 除外） */
     private void persist() {
         try {
@@ -566,6 +635,8 @@ public class BatchTaskService {
             } catch (IOException atomicFail) {
                 Files.move(tmp, tasksFilePath, StandardCopyOption.REPLACE_EXISTING);
             }
+            lastPersistAt = System.currentTimeMillis();
+            filesSincePersist = 0;
         } catch (Exception e) {
             log.error("持久化批量任务失败", e);
         }

@@ -191,16 +191,18 @@ public class PdfConvertSimpleService {
                 folderCreateRule, pdfNameSource, outputFileName, null, null, null);
     }
 
-    public void convertToDirectory(String sourcePath, String targetDir, String originalFileName,
-                                   String outputMode, String filenamePrefix, String filenameSuffix,
-                                   int folderCreateRule, int pdfNameSource, String outputFileName,
-                                   String splitType, Integer splitStartPage, Integer splitEndPage) throws Exception {
-        // 确保基础输出目录存在
-        File outputDirFile = new File(targetDir);
-        if (!outputDirFile.exists()) {
-            outputDirFile.mkdirs();
-        }
-
+    /**
+     * 解析 convertToDirectory 将要写入的完整输出路径（不建目录、无副作用）。
+     *
+     * 与 convertToDirectory 共用同一份规则逻辑：规则1/2 会在 targetDir 下按档号
+     * 建子目录、pdfNameSource 决定文件基名、前后缀原样拼接。调用方记录输出路径
+     * （如批量任务中心的 outputPath / 转换记录）时必须用本方法的结果，
+     * 不要按基础输出目录自行拼接，否则记录路径与真实产出不一致。
+     * 参数含义与 convertToDirectory 相同（outputFileName 非空时直接使用）。
+     */
+    public String resolveOutputPath(String sourcePath, String targetDir, String originalFileName,
+                                    String outputMode, String filenamePrefix, String filenameSuffix,
+                                    int folderCreateRule, int pdfNameSource, String outputFileName) {
         String outputPdfPath;
         String outputExt = ".pdf";
         String extension = getFileExtension(sourcePath).toLowerCase();
@@ -247,12 +249,6 @@ public class PdfConvertSimpleService {
             }
             // 最后再创建一个以完整档号命名的文件夹
             outputDir = outputDir + File.separator + archiveNumber;
-
-            // 确保输出目录存在
-            outputDirFile = new File(outputDir);
-            if (!outputDirFile.exists()) {
-                outputDirFile.mkdirs();
-            }
 
             // 构建PDF文件名
             String pdfBaseName;
@@ -329,12 +325,6 @@ public class PdfConvertSimpleService {
                 outputDir = outputDir + File.separator + cumulative.toString();
             }
 
-            // 确保输出目录存在
-            outputDirFile = new File(outputDir);
-            if (!outputDirFile.exists()) {
-                outputDirFile.mkdirs();
-            }
-
             // 构建PDF文件名
             String pdfBaseName;
             if (pdfNameSource == 1) {
@@ -400,6 +390,23 @@ public class PdfConvertSimpleService {
             log.info("使用PdfOutputPathBuilder构建输出路径: folderCreateRule={}, pdfNameSource={}, outputPath={}",
                     folderCreateRule, pdfNameSource, outputPdfPath);
         }
+        return outputPdfPath;
+    }
+
+    public void convertToDirectory(String sourcePath, String targetDir, String originalFileName,
+                                   String outputMode, String filenamePrefix, String filenameSuffix,
+                                   int folderCreateRule, int pdfNameSource, String outputFileName,
+                                   String splitType, Integer splitStartPage, Integer splitEndPage) throws Exception {
+        // 确保基础输出目录存在
+        File outputDirFile = new File(targetDir);
+        if (!outputDirFile.exists()) {
+            outputDirFile.mkdirs();
+        }
+
+        String outputPdfPath = resolveOutputPath(sourcePath, targetDir, originalFileName,
+                outputMode, filenamePrefix, filenameSuffix, folderCreateRule, pdfNameSource,
+                outputFileName);
+        String extension = getFileExtension(sourcePath).toLowerCase();
 
         // 确保输出目录的父目录存在（PdfOutputPathBuilder构建的路径可能包含多层目录）
         File outputFile = new File(outputPdfPath);
