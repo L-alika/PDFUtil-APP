@@ -109,11 +109,11 @@ public class DocInfoDao {
             try {
                 String sql = "UPDATE doc_info SET file_name = ?, archive_code = ?, page_count = ?, " +
                         "raw_storage_path = ?, preview_pdf_path = ?, thumb_path = ?, status = ?, " +
-                        "ocr_status = ?, folder_id = ?, update_time = ? WHERE id = ?";
+                        "ocr_status = ?, folder_id = ?, category = ?, security_level = ?, tags = ?, update_time = ? WHERE id = ?";
                 return jdbcTemplate.update(sql,
                         doc.getFileName(), doc.getArchiveCode(), doc.getPageCount(),
                         doc.getRawStoragePath(), doc.getPreviewPdfPath(), doc.getThumbPath(),
-                        doc.getStatus(), doc.getOcrStatus(), doc.getFolderId(), new Date(), doc.getId());
+                        doc.getStatus(), doc.getOcrStatus(), doc.getFolderId(), doc.getCategory(), doc.getSecurityLevel(), doc.getTags(), new Date(), doc.getId());
             } catch (Exception ignored) {
             }
         }

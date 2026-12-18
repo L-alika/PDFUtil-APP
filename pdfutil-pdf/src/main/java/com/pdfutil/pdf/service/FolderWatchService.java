@@ -82,6 +82,9 @@ public class FolderWatchService {
     @Autowired
     private BatchTaskService batchTaskService;
 
+    @Autowired(required = false)
+    private com.pdfutil.pdf.classify.ClassifyService classifyService;
+
     private Path watchFilePath;
     private final Object lock = new Object();
     private final Map<String, WatchRule> rules = new LinkedHashMap<>();
@@ -877,6 +880,17 @@ public class FolderWatchService {
                         entry.setDispositionAttempts(0);
                         addHistory(rule, entry.getPath(), "DONE",
                                 "转换完成" + dispositionNote(rule));
+                        // 智能分类：监控产物不是库内文档，按文件名找唯一同名文档自动归类
+                        if (classifyService != null) {
+                            String outName = item.getOutputPath() != null
+                                    ? new File(item.getOutputPath()).getName()
+                                    : new File(entry.getPath()).getName();
+                            // 异步执行，避免持 watch 锁做分类 IO 阻塞扫描
+                            Thread t = new Thread(() -> classifyService.autoClassifyByFileName(outName),
+                                    "watch-auto-classify");
+                            t.setDaemon(true);
+                            t.start();
+                        }
                     } else if (outcome.sourceChanged) {
                         // 源文件在转换期间被替换：当前文件是未转换的新版本，
                         // 不能记终态 DONE_DISPOSITION_FAILED（扫描会当已完成，

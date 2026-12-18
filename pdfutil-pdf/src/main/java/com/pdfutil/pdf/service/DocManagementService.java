@@ -69,6 +69,9 @@ public class DocManagementService {
     @Autowired(required = false)
     private com.pdfutil.pdf.metadata.MetadataService metadataService;
 
+    @Autowired(required = false)
+    private com.pdfutil.pdf.classify.ClassifyService classifyService;
+
     /** 全文检索后端：local=Lucene 本地索引（默认），es=Elasticsearch（可选） */
     @org.springframework.beans.factory.annotation.Value("${pdfutil.search.backend:local}")
     private String searchBackend;
@@ -384,6 +387,9 @@ public class DocManagementService {
             doc.setStatus("SUCCESS");
             doc.setOcrStatus("DONE");
             docInfoDao.update(doc);
+
+            // 智能分类：规则开启 autoClassify 时新文档入库自动归类（失败不影响入库）
+            if (classifyService != null) classifyService.autoClassifyDoc(doc.getId());
 
             task.setStatus("SUCCESS");
             task.setProgress(100);
