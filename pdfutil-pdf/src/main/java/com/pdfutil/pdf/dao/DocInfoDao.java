@@ -223,6 +223,19 @@ public class DocInfoDao {
                 .count();
     }
 
+    /** 全部现存文档 id（无分页上限）。DB 与本地缓存取并集，避免任一侧缺失导致元数据被误判为已删而静默丢失。 */
+    public Set<String> findAllIds() {
+        Set<String> ids = new HashSet<>(localCache.keySet());
+        if (jdbcTemplate != null) {
+            try {
+                ids.addAll(jdbcTemplate.queryForList("SELECT id FROM doc_info", String.class));
+            } catch (Exception ignored) {
+            }
+        }
+        ids.remove(null);
+        return ids;
+    }
+
     public int deleteById(String id) {
         localCache.remove(id);
         persistLocal();
