@@ -42,7 +42,52 @@
         function qcEsc(v) {
             return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
         }
-        function renderQc() {
+                async function metaFetch(path, opts) {
+            const headers = await qcHeaders();
+            const res = await fetch(path, Object.assign({}, opts || {}, { headers }));
+            const data = await res.json();
+            if (data.code !== 0 && data.code !== 200) throw new Error(data.msg || '请求失败');
+            return data.data;
+        }
+        async function loadMetadataOverview() {
+            const msg = document.getElementById('metaMsg');
+            const result = document.getElementById('metaResult');
+            const select = document.getElementById('metaTemplateSelect');
+            try {
+                const templates = await metaFetch('/api/pdf/metadata/templates');
+                const prev = select.value;
+                select.innerHTML = templates.map(t => `<option value="${qcEsc(t.id)}">${qcEsc(t.name)}${t.builtin ? '（内置）' : ''}</option>`).join('');
+                if (prev) select.value = prev;
+                const records = await metaFetch('/api/pdf/metadata/records?templateId=' + encodeURIComponent(select.value));
+                const tpl = templates.find(t => t.id === select.value);
+                const fields = tpl ? tpl.fields.map(f => f.label + (f.required ? '*' : '')).join('、') : '';
+                result.innerHTML = `<div class="mb-2">模板字段：${qcEsc(fields)}</div>`
+                    + `<div class="mb-2">已著录 ${records.length} 个文档</div>`
+                    + '<table class="w-full border-collapse"><thead><tr class="text-left border-b border-border"><th class="py-2">文件</th><th>档号</th><th>题名</th><th>更新时间</th></tr></thead><tbody>'
+                    + records.map(r => `<tr class="border-b border-border"><td class="py-2 pr-2">${qcEsc(r.fileName || '')}</td><td class="pr-2">${qcEsc((r.values || {}).danghao || '')}</td><td class="pr-2">${qcEsc((r.values || {}).title || '')}</td><td>${qcEsc(r.updatedAt || '')}</td></tr>`).join('')
+                    + '</tbody></table>';
+                msg.textContent = '';
+            } catch (e) { msg.textContent = e.message || '加载失败（后端未启动？）'; }
+        }
+        document.addEventListener('DOMContentLoaded', () => {
+            const refreshBtn = document.getElementById('metaRefreshBtn');
+            const exportBtn = document.getElementById('metaExportBtn');
+            const select = document.getElementById('metaTemplateSelect');
+            if (refreshBtn) refreshBtn.addEventListener('click', loadMetadataOverview);
+            if (select) select.addEventListener('change', loadMetadataOverview);
+            if (exportBtn) exportBtn.addEventListener('click', async () => {
+                try {
+                    const headers = await qcHeaders();
+                    const res = await fetch('/api/pdf/metadata/export?format=xlsx&templateId=' + encodeURIComponent(select.value), { headers });
+                    if (!res.ok) throw new Error('导出失败');
+                    const url = URL.createObjectURL(await res.blob());
+                    const a = document.createElement('a');
+                    a.href = url; a.download = '档案目录.xlsx'; a.click();
+                    URL.revokeObjectURL(url);
+                } catch (e) { document.getElementById('metaMsg').textContent = e.message; }
+            });
+        });
+function renderQc() {
             const summaryEl = document.getElementById('qcSummary');
             const resultEl = document.getElementById('qcResult');
             if (!qcJob) { summaryEl.innerHTML = ''; resultEl.innerHTML = ''; return; }
@@ -249,6 +294,10 @@
         <button id="topTabProof" class="flex-1 px-6 py-3 text-sm font-medium text-slate-500 hover:text-slate-700 border-b-2 border-transparent flex items-center justify-center gap-2">
             <span class="material-symbols-outlined text-sm">spellcheck</span>
             OCR 校对
+        </button>
+        <button id="topTabMeta" class="flex-1 px-6 py-3 text-sm font-medium text-slate-500 hover:text-slate-700 border-b-2 border-transparent flex items-center justify-center gap-2">
+            <span class="material-symbols-outlined text-sm">description</span>
+            元数据模板
         </button>
     </div>
 
@@ -1041,6 +1090,20 @@
                 </div>
             </div>
         </div>
+        <!-- 档案元数据模板区块 -->
+        <div id="metaSection" class="flex-1 flex flex-col overflow-hidden" style="display: none;">
+            <div class="flex-1 p-6 overflow-auto">
+                <h3 class="text-base font-bold text-slate-900 mb-1">档案元数据模板</h3>
+                <p class="text-sm text-slate-500 mb-4">模板与著录概览；批量套用、字段编辑请在 Web 端「元数据模板」页操作。</p>
+                <div class="flex gap-2 mb-4 items-center">
+                    <select id="metaTemplateSelect" class="border border-border rounded-xl px-3 py-2 text-sm"></select>
+                    <button id="metaRefreshBtn" class="px-4 py-2 border border-border rounded-xl text-sm">刷新</button>
+                    <button id="metaExportBtn" class="px-4 py-2 bg-primary hover:bg-primary-hover text-white font-semibold rounded-xl text-sm">导出 Excel 目录</button>
+                    <span id="metaMsg" class="text-sm text-slate-500"></span>
+                </div>
+                <div id="metaResult" class="text-sm text-slate-600"></div>
+            </div>
+        </div>
     </main>
 
     <!-- 转换中遮罩层 -->
@@ -1125,6 +1188,8 @@
         const qcSection = document.getElementById('qcSection');
         const topTabProof = document.getElementById('topTabProof');
         const proofSection = document.getElementById('proofSection');
+        const topTabMeta = document.getElementById('topTabMeta');
+        const metaSection = document.getElementById('metaSection');
         const archiveMetadataPanel = document.getElementById('archiveMetadataPanel');
         const archiveFileList = document.getElementById('archiveFileList');
         const addArchiveFilesBtn = document.getElementById('addArchiveFilesBtn');
@@ -1421,6 +1486,7 @@
             topTabTasks.addEventListener('click', () => switchTopTab('tasks'));
             topTabQc.addEventListener('click', () => switchTopTab('qc'));
             topTabProof.addEventListener('click', () => switchTopTab('proof'));
+            topTabMeta.addEventListener('click', () => switchTopTab('meta'));
         }
 
         // 切换顶层标签（PDF转换 / 批量复制 / 统计信息 / 档案著录）
@@ -1429,7 +1495,7 @@
             const topTabBar = document.getElementById('topTabBar');
 
             // 重置所有标签样式
-            [topTabPdf, topTabCopy, topTabStats, topTabArchive, topTabTasks, topTabQc, topTabProof].forEach(el => {
+            [topTabPdf, topTabCopy, topTabStats, topTabArchive, topTabTasks, topTabQc, topTabProof, topTabMeta].forEach(el => {
                 el.classList.remove('text-primary', 'border-primary', 'bg-white');
                 el.classList.add('text-slate-500', 'border-transparent');
             });
@@ -1443,6 +1509,7 @@
             stopTaskPolling();
             qcSection.style.display = 'none';
             proofSection.style.display = 'none';
+            metaSection.style.display = 'none';
             if (archiveMetadataPanel) archiveMetadataPanel.classList.add('hidden');
 
             if (tab === 'pdf') {
@@ -1494,6 +1561,13 @@
                 if (settingsPanel) settingsPanel.style.display = 'none';
                 if (topTabBar) topTabBar.classList.add('right-0');
                 initProofreading();
+            } else if (tab === 'meta') {
+                topTabMeta.classList.add('text-primary', 'border-primary', 'bg-white');
+                topTabMeta.classList.remove('text-slate-500', 'border-transparent');
+                metaSection.style.display = '';
+                if (settingsPanel) settingsPanel.style.display = 'none';
+                if (topTabBar) topTabBar.classList.add('right-0');
+                loadMetadataOverview();
             }
         }
 

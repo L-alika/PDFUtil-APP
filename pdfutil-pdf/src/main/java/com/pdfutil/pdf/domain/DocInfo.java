@@ -3,6 +3,7 @@ package com.pdfutil.pdf.domain;
 import com.fasterxml.jackson.annotation.JsonFormat;
 import java.io.Serializable;
 import java.util.Date;
+import java.util.Map;
 
 /**
  * 文档信息实体类 (对应 doc_info 表)
@@ -73,6 +74,12 @@ public class DocInfo implements Serializable {
     /** 更新时间 */
     @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss", timezone = "GMT+8")
     private Date updateTime;
+
+    /** 档案元数据著录值（非表字段，列表/详情附带返回） */
+    private Map<String, String> metadata;
+
+    public Map<String, String> getMetadata() { return metadata; }
+    public void setMetadata(Map<String, String> metadata) { this.metadata = metadata; }
 
     public String getId() {
         return id;
