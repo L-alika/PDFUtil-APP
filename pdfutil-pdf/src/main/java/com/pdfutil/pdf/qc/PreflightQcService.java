@@ -195,7 +195,7 @@ public class PreflightQcService {
                 }
                 synchronized (this) {
                     job.getResults().add(r);
-                    recount(job);
+                    recount(job, r);
                 }
             }
             synchronized (this) {
@@ -212,16 +212,19 @@ public class PreflightQcService {
         synchronized (this) { persist(); }
     }
 
-    private void recount(Job job) {
-        int pass = 0, warn = 0, fail = 0;
-        for (FileResult r : job.getResults()) {
-            if ("FAIL".equals(r.getStatus())) fail++;
-            else if ("WARN".equals(r.getStatus())) warn++;
-            else pass++;
+    /**
+     * 增量计数：此前每检完一个文件就全量重扫 results 重算 summary，
+     * 单批 N 个文件 O(N^2)；现每文件 O(1) 累加（summary 初始为 0，
+     * 且 results 只追加不修改，结果等价）。
+     */
+    private void recount(Job job, FileResult r) {
+        if ("FAIL".equals(r.getStatus())) {
+            job.getSummary().setFail(job.getSummary().getFail() + 1);
+        } else if ("WARN".equals(r.getStatus())) {
+            job.getSummary().setWarn(job.getSummary().getWarn() + 1);
+        } else {
+            job.getSummary().setPass(job.getSummary().getPass() + 1);
         }
-        job.getSummary().setPass(pass);
-        job.getSummary().setWarn(warn);
-        job.getSummary().setFail(fail);
     }
 
     public synchronized Job get(String id) { return snapshot(jobs.get(id)); }
