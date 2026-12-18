@@ -2,6 +2,7 @@ package com.pdfutil.pdf.dao;
 
 import com.alibaba.fastjson.JSON;
 import com.pdfutil.pdf.domain.DocTask;
+import com.pdfutil.pdf.utils.CoalescingJsonPersister;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -12,6 +13,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 import javax.annotation.PostConstruct;
+import javax.annotation.PreDestroy;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -37,6 +39,7 @@ public class DocTaskDao {
 
     private final Map<String, DocTask> localCache = new ConcurrentHashMap<>();
     private File storageFile;
+    private CoalescingJsonPersister persister;
 
     @PostConstruct
     public void init() {
@@ -46,6 +49,8 @@ public class DocTaskDao {
                 dir.mkdirs();
             }
             storageFile = new File(dir, "doc_tasks.json");
+            persister = new CoalescingJsonPersister(storageFile.toPath(),
+                    () -> new ArrayList<>(localCache.values()));
             if (storageFile.exists()) {
                 String json = Files.readString(storageFile.toPath(), StandardCharsets.UTF_8);
                 List<DocTask> list = JSON.parseArray(json, DocTask.class);
@@ -60,14 +65,14 @@ public class DocTaskDao {
         }
     }
 
-    private synchronized void persistLocal() {
-        if (storageFile == null) return;
-        try {
-            String json = JSON.toJSONString(new ArrayList<>(localCache.values()), true);
-            Files.writeString(storageFile.toPath(), json, StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            log.error("持久化本地任务记录失败: {}", e.getMessage());
-        }
+    /** 合并落盘：任务状态高频 update 不再逐条全量重写（见 CoalescingJsonPersister）。 */
+    private void persistLocal() {
+        if (persister != null) persister.markDirty();
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        if (persister != null) persister.flushNow();
     }
 
     public int insert(DocTask task) {

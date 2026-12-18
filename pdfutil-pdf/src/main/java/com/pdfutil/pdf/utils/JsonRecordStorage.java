@@ -11,17 +11,23 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import javax.annotation.PostConstruct;
-import java.io.*;
+import javax.annotation.PreDestroy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.stream.Collectors;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * JSON文件存储工具类
@@ -42,9 +48,12 @@ public class JsonRecordStorage {
 
     private Path recordsFilePath;
     private AtomicLong idGenerator = new AtomicLong(0);
-    private final Object lock = new Object();
-    // 增加内存缓存以极大提高高并发读取性能并避免高频磁盘I/O与CPU消耗
-    private final List<PdfConvertRecord> cache = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
+    // 新记录在队首。ArrayDeque 头插 O(1)，替代 CopyOnWriteArrayList.add(0, ...)
+    // 每次全数组拷贝 O(N)；index 使 findById O(1)，替代 loadAll 拷贝+线性扫描。
+    private final ArrayDeque<PdfConvertRecord> cache = new ArrayDeque<>();
+    private final Map<Long, PdfConvertRecord> index = new HashMap<>();
+    private CoalescingJsonPersister persister;
 
     @PostConstruct
     public void init() {
@@ -57,6 +66,7 @@ public class JsonRecordStorage {
             }
 
             recordsFilePath = dataPath.resolve(RECORDS_FILE);
+            persister = new CoalescingJsonPersister(recordsFilePath, this::snapshotRecords);
 
             // 如果文件不存在，创建空文件并写入空数组
             if (!Files.exists(recordsFilePath)) {
@@ -74,7 +84,12 @@ public class JsonRecordStorage {
                     PdfConvertRecord record = obj.toJavaObject(PdfConvertRecord.class);
                     records.add(record);
                 }
-                cache.addAll(records);
+                for (PdfConvertRecord record : records) {
+                    cache.addLast(record);
+                    if (record.getId() != null) {
+                        index.putIfAbsent(record.getId(), record);
+                    }
+                }
             }
 
             // 初始化ID生成器
@@ -98,41 +113,41 @@ public class JsonRecordStorage {
      * 从内存缓存直接读取，无需加锁，支持高并发并发读取
      */
     public List<PdfConvertRecord> loadAll() {
-        return new ArrayList<>(cache);
+        rwLock.readLock().lock();
+        try {
+            return new ArrayList<>(cache);
+        } finally {
+            rwLock.readLock().unlock();
+        }
+    }
+
+    private List<PdfConvertRecord> snapshotRecords() {
+        return loadAll();
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        if (persister != null) {
+            persister.flushNow();
+        }
     }
 
     /**
-     * 保存所有记录
-     * 同步更新内存缓存并持久化到磁盘中
+     * 合并落盘：此前每条 insert/update 都 pretty-print 全量重写 records.json，
+     * 批量转换 N 个文件即 O(N^2) 字节写盘。现内存先行、累计/定时合并写，
+     * 删除/清空/正常关闭强制落盘（见 CoalescingJsonPersister）。
      */
-    private void saveRecords(List<PdfConvertRecord> records) {
-        synchronized (lock) {
-            try {
-                String json = JSON.toJSONString(records != null ? records : new ArrayList<>(), true);
-                byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+    private void markDirty() {
+        if (persister != null) {
+            persister.markDirty();
+        }
+    }
 
-                // 使用原子文件写入：先写临时文件，再原子替换目标文件，防止写入中断导致数据损坏
-                Path parent = recordsFilePath.getParent();
-                if (parent != null && !Files.exists(parent)) {
-                    Files.createDirectories(parent);
-                }
-                Path tmpFile = recordsFilePath.resolveSibling(RECORDS_FILE + ".tmp." + System.currentTimeMillis());
-                Files.write(tmpFile, bytes);
-                try {
-                    Files.move(tmpFile, recordsFilePath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                } catch (Exception e) {
-                    // 部分文件系统或Windows跨卷不支持ATOMIC_MOVE时回退到普通REPLACE_EXISTING
-                    Files.move(tmpFile, recordsFilePath, StandardCopyOption.REPLACE_EXISTING);
-                }
-
-                // 磁盘持久化成功后再更新内存缓存，确保数据一致性
-                cache.clear();
-                if (records != null) {
-                    cache.addAll(records);
-                }
-            } catch (Exception e) {
-                log.error("保存记录失败", e);
-                throw new RuntimeException("保存记录失败", e);
+    private void flushOrThrow() {
+        if (persister != null) {
+            persister.markDirty();
+            if (!persister.flushNow()) {
+                throw new RuntimeException("保存记录失败");
             }
         }
     }
@@ -151,10 +166,12 @@ public class JsonRecordStorage {
         if (id == null) {
             return null;
         }
-        return loadAll().stream()
-                .filter(r -> id.equals(r.getId()))
-                .findFirst()
-                .orElse(null);
+        rwLock.readLock().lock();
+        try {
+            return index.get(id);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     /**
@@ -167,23 +184,24 @@ public class JsonRecordStorage {
             return records;
         }
 
-        return records.stream()
-                .filter(r -> {
-                    if (StringUtils.isNotEmpty(query.getSourceFileName()) &&
-                            !r.getSourceFileName().contains(query.getSourceFileName())) {
-                        return false;
-                    }
-                    if (StringUtils.isNotEmpty(query.getStatus()) &&
-                            !query.getStatus().equals(r.getStatus())) {
-                        return false;
-                    }
-                    if (StringUtils.isNotEmpty(query.getConvertType()) &&
-                            !query.getConvertType().equals(r.getConvertType())) {
-                        return false;
-                    }
-                    return true;
-                })
-                .collect(Collectors.toList());
+        List<PdfConvertRecord> result = new ArrayList<>();
+        for (PdfConvertRecord r : records) {
+            if (StringUtils.isNotEmpty(query.getSourceFileName())
+                    && (r.getSourceFileName() == null
+                        || !r.getSourceFileName().contains(query.getSourceFileName()))) {
+                continue;
+            }
+            if (StringUtils.isNotEmpty(query.getStatus())
+                    && !query.getStatus().equals(r.getStatus())) {
+                continue;
+            }
+            if (StringUtils.isNotEmpty(query.getConvertType())
+                    && !query.getConvertType().equals(r.getConvertType())) {
+                continue;
+            }
+            result.add(r);
+        }
+        return result;
     }
 
     /**
@@ -194,19 +212,19 @@ public class JsonRecordStorage {
             return 0;
         }
 
-        synchronized (lock) {
-            List<PdfConvertRecord> records = loadAll();
-
+        rwLock.writeLock().lock();
+        try {
             if (record.getId() == null) {
                 record.setId(generateId());
             }
-
-            records.add(0, record); // 新记录放在最前面
-            saveRecords(records);
-
-            log.debug("插入记录: id={}, fileName={}", record.getId(), record.getSourceFileName());
-            return 1;
+            cache.addFirst(record); // 新记录放在最前面，O(1)
+            index.put(record.getId(), record);
+        } finally {
+            rwLock.writeLock().unlock();
         }
+        markDirty();
+        log.debug("插入记录: id={}, fileName={}", record.getId(), record.getSourceFileName());
+        return 1;
     }
 
     /**
@@ -217,20 +235,29 @@ public class JsonRecordStorage {
             return 0;
         }
 
-        synchronized (lock) {
-            List<PdfConvertRecord> records = loadAll();
-
-            for (int i = 0; i < records.size(); i++) {
-                if (record.getId().equals(records.get(i).getId())) {
-                    records.set(i, record);
-                    saveRecords(records);
-                    log.debug("更新记录: id={}", record.getId());
-                    return 1;
-                }
+        rwLock.writeLock().lock();
+        try {
+            PdfConvertRecord existing = index.get(record.getId());
+            if (existing == null) {
+                return 0;
             }
-
-            return 0;
+            if (existing != record) {
+                // 异对象更新：原位替换保持列表顺序。调用方多为同对象原地修改，
+                // 走 O(1) 路径；此重建仅发生在请求体新建对象更新时。
+                ArrayDeque<PdfConvertRecord> rebuilt = new ArrayDeque<>(cache.size());
+                for (PdfConvertRecord r : cache) {
+                    rebuilt.addLast(r == existing ? record : r);
+                }
+                cache.clear();
+                cache.addAll(rebuilt);
+                index.put(record.getId(), record);
+            }
+        } finally {
+            rwLock.writeLock().unlock();
         }
+        markDirty();
+        log.debug("更新记录: id={}", record.getId());
+        return 1;
     }
 
     /**
@@ -241,22 +268,22 @@ public class JsonRecordStorage {
             return 0;
         }
 
-        synchronized (lock) {
-            List<PdfConvertRecord> records = loadAll();
-            int originalSize = records.size();
-
-            records = records.stream()
-                    .filter(r -> !id.equals(r.getId()))
-                    .collect(Collectors.toList());
-
-            if (records.size() < originalSize) {
-                saveRecords(records);
-                log.debug("删除记录: id={}", id);
-                return 1;
-            }
-
-            return 0;
+        int deleted;
+        rwLock.writeLock().lock();
+        try {
+            int originalSize = cache.size();
+            cache.removeIf(r -> id.equals(r.getId()));
+            index.remove(id);
+            deleted = originalSize - cache.size();
+        } finally {
+            rwLock.writeLock().unlock();
         }
+        if (deleted > 0) {
+            flushOrThrow();
+            log.debug("删除记录: id={}", id);
+            return 1;
+        }
+        return 0;
     }
 
     /**
@@ -267,68 +294,83 @@ public class JsonRecordStorage {
             return 0;
         }
 
-        synchronized (lock) {
-            List<PdfConvertRecord> records = loadAll();
-            int originalSize = records.size();
-
-            List<Long> idList = new ArrayList<>();
-            for (Long id : ids) {
-                idList.add(id);
+        // HashSet 判存：O(N+M)，替代 List.contains 的 O(N*M)
+        Set<Long> idSet = new HashSet<>(Arrays.asList(ids));
+        int deleted;
+        rwLock.writeLock().lock();
+        try {
+            int originalSize = cache.size();
+            cache.removeIf(r -> idSet.contains(r.getId()));
+            for (Long id : idSet) {
+                index.remove(id);
             }
-
-            records = records.stream()
-                    .filter(r -> !idList.contains(r.getId()))
-                    .collect(Collectors.toList());
-
-            int deleted = originalSize - records.size();
-            if (deleted > 0) {
-                saveRecords(records);
-                log.debug("批量删除记录: count={}", deleted);
-            }
-
-            return deleted;
+            deleted = originalSize - cache.size();
+        } finally {
+            rwLock.writeLock().unlock();
         }
+        if (deleted > 0) {
+            flushOrThrow();
+            log.debug("批量删除记录: count={}", deleted);
+        }
+        return deleted;
     }
 
     /**
      * 获取记录总数
      */
     public long count() {
-        return loadAll().size();
+        rwLock.readLock().lock();
+        try {
+            return cache.size();
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     /**
      * 分页查询
      */
     public List<PdfConvertRecord> findByPage(int pageNum, int pageSize) {
-        List<PdfConvertRecord> records = loadAll();
-
-        int start = (pageNum - 1) * pageSize;
-        int end = Math.min(start + pageSize, records.size());
-
-        if (start >= records.size()) {
+        if (pageNum < 1 || pageSize <= 0) {
             return new ArrayList<>();
         }
-
-        return records.subList(start, end);
+        // 只拷贝目标页，替代先 loadAll 全量拷贝再 subList
+        long start = (long) (pageNum - 1) * pageSize;
+        List<PdfConvertRecord> page = new ArrayList<>(Math.min(pageSize, 1024));
+        rwLock.readLock().lock();
+        try {
+            Iterator<PdfConvertRecord> it = cache.iterator();
+            long skipped = 0;
+            while (it.hasNext() && skipped < start) {
+                it.next();
+                skipped++;
+            }
+            while (it.hasNext() && page.size() < pageSize) {
+                page.add(it.next());
+            }
+        } finally {
+            rwLock.readLock().unlock();
+        }
+        return page;
     }
 
     /**
      * 清空所有记录
      */
     public int clearAll() {
-        synchronized (lock) {
-            try {
-                int count = loadAll().size();
-                saveRecords(new ArrayList<>());
-                // 重置ID生成器
-                idGenerator.set(0);
-                log.info("清空所有记录: count={}", count);
-                return count;
-            } catch (Exception e) {
-                log.error("清空记录失败", e);
-                throw new RuntimeException("清空记录失败", e);
-            }
+        int count;
+        rwLock.writeLock().lock();
+        try {
+            count = cache.size();
+            cache.clear();
+            index.clear();
+            // 重置ID生成器
+            idGenerator.set(0);
+        } finally {
+            rwLock.writeLock().unlock();
         }
+        flushOrThrow();
+        log.info("清空所有记录: count={}", count);
+        return count;
     }
 }
