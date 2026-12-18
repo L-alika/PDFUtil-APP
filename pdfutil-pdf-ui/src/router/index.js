@@ -56,6 +56,12 @@ const routes = [
         name: 'MetadataTemplates',
         component: () => import('@/views/pdf/Metadata.vue'),
         meta: { title: '档案元数据模板' }
+      },
+      {
+        path: 'toolbox',
+        name: 'PdfToolbox',
+        component: () => import('@/views/pdf/Toolbox.vue'),
+        meta: { title: 'PDF 工具箱' }
       }
     ]
   },
