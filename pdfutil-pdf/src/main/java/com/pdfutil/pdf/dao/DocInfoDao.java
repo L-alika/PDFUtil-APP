@@ -235,4 +235,47 @@ public class DocInfoDao {
         }
         return 1;
     }
+
+    /**
+     * 全部文档（无分页上限），按创建时间倒序。
+     * 数据库与本地缓存取并集（同 id 以数据库为准）：双轨写入任一侧失败时另一侧仍可见，
+     * 删除同时清两侧，不会把已删文档带回来。供元数据导入/批量著录等全量场景使用，
+     * 避免 findList 分页上限把旧文档静默截掉。
+     */
+    public List<DocInfo> findAll() {
+        Map<String, DocInfo> byId = new LinkedHashMap<>();
+        if (jdbcTemplate != null) {
+            try {
+                for (DocInfo d : jdbcTemplate.query(
+                        "SELECT * FROM doc_info ORDER BY create_time DESC",
+                        new BeanPropertyRowMapper<>(DocInfo.class)))
+                    if (d.getId() != null) byId.put(d.getId(), d);
+            } catch (Exception ignored) {
+            }
+        }
+        for (DocInfo d : localCache.values())
+            if (d.getId() != null) byId.putIfAbsent(d.getId(), d);
+        List<DocInfo> all = new ArrayList<>(byId.values());
+        all.sort((a, b) -> {
+            if (a.getCreateTime() == null && b.getCreateTime() == null) return 0;
+            if (a.getCreateTime() == null) return 1;
+            if (b.getCreateTime() == null) return -1;
+            return b.getCreateTime().compareTo(a.getCreateTime());
+        });
+        return all;
+    }
+
+    /** 全部文档 ID（无分页上限），数据库与本地缓存取并集，理由同 findAll。 */
+    public Set<String> findAllIds() {
+        Set<String> ids = new HashSet<>();
+        if (jdbcTemplate != null) {
+            try {
+                ids.addAll(jdbcTemplate.queryForList("SELECT id FROM doc_info", String.class));
+            } catch (Exception ignored) {
+            }
+        }
+        ids.addAll(localCache.keySet());
+        ids.remove(null);
+        return ids;
+    }
 }

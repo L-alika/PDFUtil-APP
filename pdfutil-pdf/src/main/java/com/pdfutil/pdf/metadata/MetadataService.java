@@ -197,10 +197,8 @@ public class MetadataService {
     }
 
     private Set<String> existingDocIds() {
-        Set<String> ids = new HashSet<>();
-        for (DocInfo d : docInfoDao.findList(null, null, null, null, "ALL", 1, 100000))
-            if (d.getId() != null) ids.add(d.getId());
-        return ids;
+        // 无上限全量 ID：findList 分页上限会把旧文档误判为已删除，元数据被静默过滤
+        return docInfoDao.findAllIds();
     }
 
     public DocMetadata saveRecord(String docId, SaveRecordRequest req) {
@@ -448,7 +446,7 @@ public class MetadataService {
         if (colField.isEmpty())
             throw new IllegalArgumentException("导入文件列与模板字段不匹配，未识别到任何字段列（表头应为模板字段名）");
 
-        List<DocInfo> allDocs = docInfoDao.findList(null, null, null, null, "ALL", 1, 100000);
+        List<DocInfo> allDocs = docInfoDao.findAll();
         Map<String, DocInfo> byId = new HashMap<>();
         Map<String, List<DocInfo>> byFileName = new HashMap<>(), byArchive = new HashMap<>();
         for (DocInfo d : allDocs) {
@@ -590,7 +588,10 @@ public class MetadataService {
                 if (d != null) docs.add(d);
             }
         } else if (req.folderId != null) {
-            docs = docInfoDao.findList(null, null, null, null, req.folderId, 1, 100000);
+            // 全量取后按文件夹过滤，避免分页上限截掉旧文档
+            for (DocInfo d : docInfoDao.findAll())
+                if ("ALL".equalsIgnoreCase(req.folderId) || req.folderId.equals(d.getFolderId()))
+                    docs.add(d);
         }
         return docs;
     }
