@@ -61,6 +61,9 @@
                 + '</tbody></table>';
             document.getElementById('qcExportBtn').style.display = qcJob.status === 'COMPLETED' ? '' : 'none';
         }
+        // 本脚本在 head 中执行，body 元素尚未解析；等 DOM 就绪再绑定，
+        // 否则 getElementById('qcStartBtn') 为 null 抛错，开始/导出按钮无法绑定。
+        document.addEventListener('DOMContentLoaded', () => {
         document.querySelectorAll('.qc-filter-btn').forEach(btn => {
             btn.addEventListener('click', () => { qcFilter = btn.dataset.qcFilter; renderQc(); });
         });
@@ -109,6 +112,7 @@
             a.download = `preflight-qc-${qcJob.id}.csv`;
             a.click();
             URL.revokeObjectURL(url);
+        });
         });
     </script>
     <style>

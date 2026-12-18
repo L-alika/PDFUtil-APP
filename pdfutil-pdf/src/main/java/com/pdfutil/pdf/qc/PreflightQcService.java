@@ -6,14 +6,15 @@ import com.pdfutil.pdf.config.QcProperties;
 import com.pdfutil.pdf.qc.QcModels.CheckItem;
 import com.pdfutil.pdf.qc.QcModels.FileResult;
 import com.pdfutil.pdf.qc.QcModels.Job;
+import org.apache.pdfbox.contentstream.PDFGraphicsStreamEngine;
+import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException;
-import org.apache.pdfbox.pdmodel.graphics.PDXObject;
-import org.apache.pdfbox.pdmodel.graphics.form.PDFormXObject;
-import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
+import org.apache.pdfbox.pdmodel.graphics.image.PDImage;
 import org.apache.pdfbox.rendering.ImageType;
 import org.apache.pdfbox.rendering.PDFRenderer;
+import org.apache.pdfbox.util.Matrix;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -28,6 +29,7 @@ import javax.imageio.metadata.IIOMetadata;
 import javax.imageio.stream.ImageInputStream;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
+import java.awt.geom.Point2D;
 import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.FileInputStream;
@@ -172,7 +174,9 @@ public class PreflightQcService {
         } else {
             executor.submit(() -> run(job, files));
         }
-        return job;
+        // 返回快照而非可变 Job 本体：异步 worker 还在追加 results，
+        // 调用方做 JSON 序列化时不持锁，直接返回本体可能序列化失败/进度不一致。
+        return snapshot(job);
     }
 
     private void run(Job job, List<File> files) {
@@ -194,12 +198,17 @@ public class PreflightQcService {
                     recount(job);
                 }
             }
-            job.setStatus("COMPLETED");
+            synchronized (this) {
+                job.setStatus("COMPLETED");
+                job.setFinishedAt(LocalDateTime.now().format(TS));
+            }
         } catch (Exception e) {
-            job.setStatus("FAILED");
-            job.setError(e.getMessage());
+            synchronized (this) {
+                job.setStatus("FAILED");
+                job.setError(e.getMessage());
+                job.setFinishedAt(LocalDateTime.now().format(TS));
+            }
         }
-        job.setFinishedAt(LocalDateTime.now().format(TS));
         synchronized (this) { persist(); }
     }
 
@@ -215,15 +224,62 @@ public class PreflightQcService {
         job.getSummary().setFail(fail);
     }
 
-    public synchronized Job get(String id) { return jobs.get(id); }
+    public synchronized Job get(String id) { return snapshot(jobs.get(id)); }
 
     public synchronized List<Job> list() {
-        List<Job> list = new ArrayList<>(jobs.values());
+        List<Job> list = new ArrayList<>();
+        for (Job job : jobs.values()) list.add(snapshot(job));
         list.sort(Comparator.comparing(Job::getCreatedAt, Comparator.nullsFirst(String::compareTo)).reversed());
         return list;
     }
 
+    /**
+     * 深拷贝快照（summary/results/checks 均拷贝）。异步 worker 在锁内追加
+     * results 并更新 summary/status，读取方（JSON 序列化、CSV 导出）不持锁，
+     * 故对外一律返回快照，避免并发修改导致序列化失败或读到不一致进度。
+     */
+    private synchronized Job snapshot(Job job) {
+        if (job == null) return null;
+        Job copy = new Job();
+        copy.setId(job.getId());
+        copy.setStatus(job.getStatus());
+        copy.setCreatedAt(job.getCreatedAt());
+        copy.setFinishedAt(job.getFinishedAt());
+        copy.setError(job.getError());
+        QcModels.Summary summary = new QcModels.Summary();
+        if (job.getSummary() != null) {
+            summary.setTotal(job.getSummary().getTotal());
+            summary.setPass(job.getSummary().getPass());
+            summary.setWarn(job.getSummary().getWarn());
+            summary.setFail(job.getSummary().getFail());
+        }
+        copy.setSummary(summary);
+        List<FileResult> results = new ArrayList<>();
+        if (job.getResults() != null) {
+            for (FileResult r : job.getResults()) {
+                FileResult fr = new FileResult();
+                fr.setPath(r.getPath());
+                fr.setFileName(r.getFileName());
+                fr.setStatus(r.getStatus());
+                fr.setSizeBytes(r.getSizeBytes());
+                fr.setPageCount(r.getPageCount());
+                List<CheckItem> checks = new ArrayList<>();
+                if (r.getChecks() != null) {
+                    for (CheckItem c : r.getChecks()) {
+                        checks.add(new CheckItem(c.getName(), c.getStatus(),
+                                c.getMeasured(), c.getMessage()));
+                    }
+                }
+                fr.setChecks(checks);
+                results.add(fr);
+            }
+        }
+        copy.setResults(results);
+        return copy;
+    }
+
     public String toCsv(Job job) {
+        job = snapshot(job);
         StringBuilder sb = new StringBuilder("\uFEFF");
         sb.append("文件,路径,大小字节,页数,总体结论,检测项,结论,实测值,说明\r\n");
         for (FileResult r : job.getResults()) {
@@ -364,23 +420,29 @@ public class PreflightQcService {
             } else {
                 r.getChecks().add(new CheckItem("页数", "PASS", pages + " 页", ""));
             }
-            // 内嵌图片 DPI：取全部页面中最低估算值
+            // 内嵌图片有效 DPI：按图片在页面上的实际放置尺寸计算（见
+            // ImageDpiCollector），取全部已绘制图片中最低值。不能用像素宽除以
+            // 整页宽——小尺寸放置的高清图（如 logo）会被严重低估而误判不合格。
             Double minDpi = null;
             int checked = Math.min(pages, props.getMaxPagesPerPdf());
             for (int i = 0; i < checked; i++) {
                 PDPage page = doc.getPage(i);
-                double pageWidthInch = page.getMediaBox().getWidth() / 72.0;
-                if (pageWidthInch <= 0) continue;
-                for (PDImageXObject img : imagesOf(page)) {
-                    double dpi = img.getWidth() / pageWidthInch;
+                ImageDpiCollector collector = new ImageDpiCollector(page);
+                try {
+                    collector.processPage(page);
+                } catch (Exception e) {
+                    // 单页内容流解析失败不中断整份质检，已收集的图仍计入
+                    log.debug("质检解析第{}页图片放置尺寸失败: {}", i + 1, e.getMessage());
+                }
+                for (double dpi : collector.effectiveDpis) {
                     if (minDpi == null || dpi < minDpi) minDpi = dpi;
                 }
             }
             if (minDpi == null) {
-                r.getChecks().add(new CheckItem("分辨率", "WARN", "无内嵌图片",
+                r.getChecks().add(new CheckItem("分辨率", "WARN", "无已绘制内嵌图片",
                         "未检出内嵌扫描图，可能是原生电子 PDF"));
             } else {
-                r.getChecks().add(dpiCheck(minDpi, "内嵌图最低估算"));
+                r.getChecks().add(dpiCheck(minDpi, "内嵌图最低有效DPI（按放置尺寸）"));
             }
             if (pages > checked) {
                 r.getChecks().add(new CheckItem("逐页检测范围", "WARN",
@@ -398,25 +460,43 @@ public class PreflightQcService {
         }
     }
 
-    private List<PDImageXObject> imagesOf(PDPage page) {
-        List<PDImageXObject> out = new ArrayList<>();
-        try {
-            if (page.getResources() == null) return out;
-            for (org.apache.pdfbox.cos.COSName name : page.getResources().getXObjectNames()) {
-                PDXObject xo = page.getResources().getXObject(name);
-                if (xo instanceof PDImageXObject) out.add((PDImageXObject) xo);
-                else if (xo instanceof PDFormXObject) {
-                    PDFormXObject form = (PDFormXObject) xo;
-                    if (form.getResources() != null) {
-                        for (org.apache.pdfbox.cos.COSName n2 : form.getResources().getXObjectNames()) {
-                            PDXObject xo2 = form.getResources().getXObject(n2);
-                            if (xo2 instanceof PDImageXObject) out.add((PDImageXObject) xo2);
-                        }
-                    }
-                }
-            }
-        } catch (Exception ignored) {}
-        return out;
+    /**
+     * 遍历页面内容流（含 Form XObject 内嵌图与内联图），按放置矩阵算有效 DPI。
+     * 图片绘制时占满单位正方形，当前变换矩阵（CTM）的缩放因子即放置宽/高
+     * （单位 pt，模长已含旋转/剪切），有效 DPI = 像素数 / (放置尺寸pt / 72)，
+     * 取横/纵较小者。未被绘制的资源图不计；1 位掩模（stencil）不代表扫描
+     * 清晰度，跳过。取舍：不处理页面 UserUnit（扫描件罕见，默认 1）。
+     */
+    private static class ImageDpiCollector extends PDFGraphicsStreamEngine {
+        private final List<Double> effectiveDpis = new ArrayList<>();
+
+        ImageDpiCollector(PDPage page) { super(page); }
+
+        @Override
+        public void drawImage(PDImage pdImage) throws IOException {
+            if (pdImage.isStencil()) return;
+            Matrix ctm = getGraphicsState().getCurrentTransformationMatrix();
+            double placedWidthPt = Math.abs(ctm.getScalingFactorX());
+            double placedHeightPt = Math.abs(ctm.getScalingFactorY());
+            if (placedWidthPt <= 0 || placedHeightPt <= 0) return;
+            double dpiX = pdImage.getWidth() / (placedWidthPt / 72.0);
+            double dpiY = pdImage.getHeight() / (placedHeightPt / 72.0);
+            effectiveDpis.add(Math.min(dpiX, dpiY));
+        }
+
+        // 其余图形操作与 DPI 无关，空实现
+        @Override public void appendRectangle(Point2D p0, Point2D p1, Point2D p2, Point2D p3) {}
+        @Override public void clip(int windingRule) {}
+        @Override public void moveTo(float x, float y) {}
+        @Override public void lineTo(float x, float y) {}
+        @Override public void curveTo(float x1, float y1, float x2, float y2, float x3, float y3) {}
+        @Override public Point2D getCurrentPoint() { return new Point2D.Float(0, 0); }
+        @Override public void closePath() {}
+        @Override public void endPath() {}
+        @Override public void strokePath() {}
+        @Override public void fillPath(int windingRule) {}
+        @Override public void fillAndStrokePath(int windingRule) {}
+        @Override public void shadingFill(COSName shadingName) {}
     }
 
     /** 空白/模糊/倾斜：只记录非 PASS 项，全部通过时记一条汇总 PASS，避免报告膨胀。 */
