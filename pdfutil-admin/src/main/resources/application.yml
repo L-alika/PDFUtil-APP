@@ -8,8 +8,8 @@ shiro:
 
 pdfutil:
   name: 格式转换工具
-  version: 1.0.0
-  copyrightYear: 2025
+  version: 1.2.0
+  copyrightYear: 2026
   profile: ${user.home}/.pdfutil/upload
   # 安全配置
   security:

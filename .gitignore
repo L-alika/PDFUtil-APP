@@ -171,3 +171,72 @@ electron-app/embedded/*
 # 授权签发私钥（绝不入库）
 tools/license-generator/license-private*.txt
 license-private*.txt
+
+######################################################################
+# 发布就绪补漏（2026-12-18）
+# 注意：.gitignore 只对未跟踪文件生效。下方带「已跟踪」注释的路径
+# （OCR 模型、离线 wheel、electron 配置等）当前仍在仓库中，忽略规则
+# 不会把它们移出仓库，只防止新增同类文件被误加；确需新增时用
+# git add -f 并在提交说明里写清原因。是否取消跟踪由维护者另行决定
+# （git rm --cached），本文件不擅自改变已跟踪状态。
+######################################################################
+
+# 环境变量与本地凭证
+.env
+.env.*
+!.env.example
+*.pfx
+*.keystore
+*.ppk
+id_rsa*
+id_ed25519*
+# Electron 本地配置含账号信息：已跟踪，见上方说明（建议改走示例文件+本地配置）
+electron-app/config/config.json
+
+# 运行时数据目录与数据文件（正常在 ~/.pdfutil，防误落仓库根目录）
+.pdfutil/
+data/
+fulltext-index/
+watch.json
+metadata-templates.json
+doc-metadata.json
+qc-reports.json
+*.ocr.json
+
+# 构建/发布产物
+electron-app/dist/
+win-unpacked/
+release/
+*.exe
+*.msi
+*.dmg
+*.AppImage
+*.blockmap
+hs_err_pid*
+replay_pid*
+
+# OCR 模型与离线包大文件：models/ 与 deploy-package/ 中已有文件已跟踪，
+# 见上方说明；新模型/新 wheel 入库需 git add -f 并说明
+*.onnx
+*.pdiparams
+*.pdmodel
+*.safetensors
+*.ckpt
+*.whl
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 测试/覆盖率产物
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
+
+# 备份与同步记录（同步记录含本机路径与目标仓库信息，不入库）
+*.bak
+*.muse-github-snapshot-sync.json
+*.muse-github-snapshot-sync.json.tmp-*
