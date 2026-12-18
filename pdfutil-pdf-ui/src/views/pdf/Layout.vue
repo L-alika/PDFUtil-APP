@@ -160,6 +160,32 @@
                 <span>表格识别</span>
               </span>
             </button>
+            <button
+              type="button"
+              class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-[13px] font-medium transition-craft cursor-pointer"
+              :class="currentRoute.includes('/pdf/classify') ? 'bg-brand-50 text-brand-600 shadow-craft-sm border border-brand-100' : 'text-ink-secondary hover:bg-canvas-hover hover:text-ink-primary'"
+              @click="navigateClassify"
+            >
+              <span class="flex items-center gap-2.5">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M7 7h.01M7 3h5c.512 0 1.024.195 1.414.586l7 7a2 2 0 010 2.828l-7 7a2 2 0 01-2.828 0l-7-7A1.994 1.994 0 013 12V7a4 4 0 014-4z"/>
+                </svg>
+                <span>智能分类</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-[13px] font-medium transition-craft cursor-pointer"
+              :class="currentRoute.includes('/pdf/stats') ? 'bg-brand-50 text-brand-600 shadow-craft-sm border border-brand-100' : 'text-ink-secondary hover:bg-canvas-hover hover:text-ink-primary'"
+              @click="navigateStats"
+            >
+              <span class="flex items-center gap-2.5">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"/>
+                </svg>
+                <span>转换统计</span>
+              </span>
+            </button>
           </nav>
 
           <!-- Divider -->
@@ -1157,6 +1183,14 @@ const navigateTableOcr = () => {
 
 const navigateWatch = () => {
   router.push('/pdf/watch')
+}
+
+const navigateClassify = () => {
+  router.push('/pdf/classify')
+}
+
+const navigateStats = () => {
+  router.push('/pdf/stats')
 }
 
 const selectFolder = (id) => {

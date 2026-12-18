@@ -70,6 +70,18 @@ const routes = [
         meta: { title: '表格识别' }
       },
       {
+        path: 'classify',
+        name: 'SmartClassify',
+        component: () => import('@/views/pdf/Classify.vue'),
+        meta: { title: '智能分类' }
+      },
+      {
+        path: 'stats',
+        name: 'ConvertStats',
+        component: () => import('@/views/pdf/Stats.vue'),
+        meta: { title: '转换统计' }
+      },
+      {
         path: 'watch',
         name: 'FolderWatch',
         component: () => import('@/views/pdf/FolderWatch.vue'),

@@ -315,6 +315,10 @@ function renderQc() {
             <span class="material-symbols-outlined text-sm">visibility</span>
             文件夹监控
         </button>
+        <button id="topTabClassify" class="flex-1 px-6 py-3 text-sm font-medium text-slate-500 hover:text-slate-700 border-b-2 border-transparent flex items-center justify-center gap-2">
+            <span class="material-symbols-outlined text-sm">sell</span>
+            智能分类
+        </button>
     </div>
 
     <!-- Main Content -->
@@ -1181,6 +1185,19 @@ function renderQc() {
                 <div id="watchResult" class="text-sm text-slate-600"></div>
             </div>
         </div>
+        <!-- 智能分类与转换统计区块 -->
+        <div id="classifySection" class="flex-1 flex flex-col overflow-hidden" style="display: none;">
+            <div class="flex-1 p-6 overflow-auto">
+                <h3 class="text-base font-bold text-slate-900 mb-1">智能分类与转换统计</h3>
+                <p class="text-sm text-slate-500 mb-4">规则概览、试运行与统计摘要；新建/编辑规则、执行与回滚、完整图表请在 Web 端「智能分类」「转换统计」页操作。</p>
+                <div class="flex gap-2 mb-3 items-center">
+                    <button id="classifyRefreshBtn" class="px-4 py-2 border border-border rounded-xl text-sm">刷新</button>
+                    <button id="classifyDryRunBtn" class="px-4 py-2 border border-border rounded-xl text-sm">试运行预览</button>
+                    <span id="classifyMsg" class="text-sm text-slate-500"></span>
+                </div>
+                <div id="classifyResult" class="text-sm text-slate-600"></div>
+            </div>
+        </div>
     </main>
 
     <!-- 转换中遮罩层 -->
@@ -1274,6 +1291,8 @@ function renderQc() {
         const topTabTable = document.getElementById('topTabTable');
         const tableSection = document.getElementById('tableSection');
         const watchSection = document.getElementById('watchSection');
+        const topTabClassify = document.getElementById('topTabClassify');
+        const classifySection = document.getElementById('classifySection');
         const searchSection = document.getElementById('searchSection');
         const archiveMetadataPanel = document.getElementById('archiveMetadataPanel');
         const archiveFileList = document.getElementById('archiveFileList');
@@ -1576,6 +1595,9 @@ function renderQc() {
             topTabSearch.addEventListener('click', () => switchTopTab('search'));
             topTabWatch.addEventListener('click', () => switchTopTab('watch'));
             topTabTable.addEventListener('click', () => switchTopTab('table'));
+            topTabClassify.addEventListener('click', () => switchTopTab('classify'));
+            document.getElementById('classifyRefreshBtn').addEventListener('click', loadClassifyOverview);
+            document.getElementById('classifyDryRunBtn').addEventListener('click', runClassifyDryRun);
             document.getElementById('tblRunBtn').addEventListener('click', runTableOcr);
             document.getElementById('watchRefreshBtn').addEventListener('click', loadWatchOverview);
             document.getElementById('ftSearchBtn').addEventListener('click', runFulltextSearch);
@@ -1590,7 +1612,7 @@ function renderQc() {
             const topTabBar = document.getElementById('topTabBar');
 
             // 重置所有标签样式
-            [topTabPdf, topTabCopy, topTabStats, topTabArchive, topTabTasks, topTabQc, topTabProof, topTabMeta, topTabToolbox, topTabSearch, topTabWatch, topTabTable].forEach(el => {
+            [topTabPdf, topTabCopy, topTabStats, topTabArchive, topTabTasks, topTabQc, topTabProof, topTabMeta, topTabToolbox, topTabSearch, topTabWatch, topTabTable, topTabClassify].forEach(el => {
                 el.classList.remove('text-primary', 'border-primary', 'bg-white');
                 el.classList.add('text-slate-500', 'border-transparent');
             });
@@ -1609,6 +1631,7 @@ function renderQc() {
             searchSection.style.display = 'none';
             watchSection.style.display = 'none';
             tableSection.style.display = 'none';
+            classifySection.style.display = 'none';
             if (archiveMetadataPanel) archiveMetadataPanel.classList.add('hidden');
 
             if (tab === 'pdf') {
@@ -1692,6 +1715,60 @@ function renderQc() {
                 if (settingsPanel) settingsPanel.style.display = 'none';
                 if (topTabBar) topTabBar.classList.add('right-0');
                 loadWatchOverview();
+            } else if (tab === 'classify') {
+                topTabClassify.classList.add('text-primary', 'border-primary', 'bg-white');
+                topTabClassify.classList.remove('text-slate-500', 'border-transparent');
+                classifySection.style.display = '';
+                if (settingsPanel) settingsPanel.style.display = 'none';
+                if (topTabBar) topTabBar.classList.add('right-0');
+                loadClassifyOverview();
+            }
+        }
+
+        async function loadClassifyOverview() {
+            const el = document.getElementById('classifyResult');
+            el.textContent = '加载中…';
+            try {
+                const headers = await qcHeaders();
+                const [rulesRes, statsRes] = await Promise.all([
+                    fetch(API_BASE + '/api/pdf/classify/rules', { headers }),
+                    fetch(API_BASE + '/api/pdf/stats/overview?granularity=day', { headers })
+                ]);
+                const rulesJson = await rulesRes.json();
+                const statsJson = await statsRes.json();
+                if (rulesJson.code !== 200) throw new Error(rulesJson.msg || '加载失败');
+                const rules = rulesJson.data || [];
+                const st = statsJson.data || {};
+                const totals = st.totals || {};
+                el.innerHTML = '<div class="font-semibold text-slate-800 mb-1">分类规则（' + rules.length + '）</div>'
+                    + (rules.length ? rules.map(r => '<div class="py-1 border-b border-border">'
+                        + qcEsc(r.name) + ' <span class="text-slate-500">优先级 ' + r.priority + ' · '
+                        + (r.enabled ? '启用' : '停用') + (r.autoClassify ? ' · 自动' : '') + '</span></div>').join('')
+                        : '<div class="mb-2">还没有规则，请在 Web 端创建。</div>')
+                    + '<div class="font-semibold text-slate-800 mt-4 mb-1">转换统计</div>'
+                    + '<div>总量 ' + (totals.total ?? '-') + ' · 成功 ' + (totals.success ?? '-')
+                    + ' · 失败 ' + (totals.failed ?? '-') + ' · 成功率 '
+                    + (totals.successRate == null ? '-' : totals.successRate + '%')
+                    + ' · OCR 页数 ' + ((st.documents || {}).ocrPages ?? '-') + '</div>';
+            } catch (e) {
+                el.textContent = '加载失败：' + e.message;
+            }
+        }
+
+        async function runClassifyDryRun() {
+            const msg = document.getElementById('classifyMsg');
+            msg.textContent = '试运行中…';
+            try {
+                const headers = await qcHeaders();
+                const res = await fetch(API_BASE + '/api/pdf/classify/dry-run', {
+                    method: 'POST', headers, body: JSON.stringify({})
+                });
+                const json = await res.json();
+                if (json.code !== 200) throw new Error(json.msg || '试运行失败');
+                const d = json.data || {};
+                msg.textContent = '试运行：扫描 ' + d.scanned + '，命中 ' + d.matched + '（未执行，详情见 Web 端）';
+            } catch (e) {
+                msg.textContent = '试运行失败：' + e.message;
             }
         }
 
