@@ -122,6 +122,14 @@ export function getTaskProgress(taskId) {
 /**
  * 执行 Elasticsearch 全文检索
  */
+export function rebuildSearchIndex() {
+  return request({ url: '/server/doc/search/rebuild-index', method: 'post' })
+}
+
+export function searchIndexStatus() {
+  return request({ url: '/server/doc/search/index-status', method: 'get' })
+}
+
 export function searchFulltext(data) {
   return request({
     url: '/server/doc/search',

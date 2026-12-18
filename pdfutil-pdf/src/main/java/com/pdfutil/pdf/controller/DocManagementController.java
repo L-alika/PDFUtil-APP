@@ -14,6 +14,7 @@ import com.pdfutil.pdf.domain.DocTask;
 import com.pdfutil.pdf.service.DocManagementService;
 import com.pdfutil.pdf.service.EsSearchService;
 import com.pdfutil.pdf.metadata.MetadataService;
+import com.pdfutil.pdf.search.LocalFulltextIndexService;
 import org.apache.commons.io.IOUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -70,6 +71,9 @@ public class DocManagementController extends BaseController {
 
     @Autowired(required = false)
     private MetadataService metadataService;
+
+    @Autowired(required = false)
+    private LocalFulltextIndexService localFulltextIndexService;
 
     // ==========================================
     // 目录文件夹管理接口
@@ -193,6 +197,7 @@ public class DocManagementController extends BaseController {
         docInfoDao.deleteById(docId);
         docPageDao.deleteByDocId(docId);
         if (metadataService != null) metadataService.deleteRecord(docId);
+        if (localFulltextIndexService != null) localFulltextIndexService.deleteDocument(docId);
         return AjaxResult.success("文档删除成功");
     }
 
@@ -342,11 +347,40 @@ public class DocManagementController extends BaseController {
         String keyword = (String) params.get("keyword");
         String archiveCode = (String) params.get("archiveCode");
         String folderId = (String) params.get("folderId");
-        int pageNum = params.containsKey("pageNum") ? ((Number) params.get("pageNum")).intValue() : 1;
-        int pageSize = params.containsKey("pageSize") ? ((Number) params.get("pageSize")).intValue() : 10;
+        int pageNum = parseIntParam(params.get("pageNum"), 1);
+        int pageSize = parseIntParam(params.get("pageSize"), 10);
+        Map<String, String> filters = new java.util.HashMap<>();
+        for (String key : new String[]{"retention", "securityLevel", "docDateFrom", "docDateTo"}) {
+            Object v = params.get(key);
+            if (v != null && !String.valueOf(v).trim().isEmpty()) filters.put(key, String.valueOf(v).trim());
+        }
 
-        Map<String, Object> searchResult = docManagementService.searchFulltext(keyword, archiveCode, folderId, pageNum, pageSize);
+        Map<String, Object> searchResult = docManagementService.searchFulltext(keyword, archiveCode, folderId, filters, pageNum, pageSize);
         return AjaxResult.success(searchResult);
+    }
+
+    private int parseIntParam(Object v, int def) {
+        if (v instanceof Number) return ((Number) v).intValue();
+        if (v != null) {
+            try { return Integer.parseInt(String.valueOf(v).trim()); } catch (NumberFormatException ignored) {}
+        }
+        return def;
+    }
+
+    /** 全量重建本地全文索引（存量文档一键建索引，异步，进度可查） */
+    @PostMapping("/search/rebuild-index")
+    public AjaxResult rebuildIndex() {
+        if (localFulltextIndexService == null) return AjaxResult.error("本地全文索引未启用");
+        return AjaxResult.success(localFulltextIndexService.rebuildAll());
+    }
+
+    @GetMapping("/search/index-status")
+    public AjaxResult indexStatus() {
+        Map<String, Object> data = new java.util.HashMap<>();
+        data.put("available", localFulltextIndexService != null && localFulltextIndexService.isAvailable());
+        data.put("rebuilding", localFulltextIndexService != null && localFulltextIndexService.isRebuilding());
+        data.put("progress", localFulltextIndexService != null ? localFulltextIndexService.rebuildProgress() : null);
+        return AjaxResult.success(data);
     }
 
     /**

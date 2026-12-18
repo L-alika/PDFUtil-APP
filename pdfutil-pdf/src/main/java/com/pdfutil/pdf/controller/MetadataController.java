@@ -4,6 +4,7 @@ import com.pdfutil.common.core.controller.BaseController;
 import com.pdfutil.common.core.domain.AjaxResult;
 import com.pdfutil.pdf.metadata.MetadataModels;
 import com.pdfutil.pdf.metadata.MetadataService;
+import com.pdfutil.pdf.search.LocalFulltextIndexService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
@@ -26,6 +27,18 @@ public class MetadataController extends BaseController {
 
     @Autowired
     private MetadataService metadataService;
+
+    @Autowired(required = false)
+    private LocalFulltextIndexService localFulltextIndexService;
+
+    private void reindexAfterMetadata(List<String> docIds) {
+        if (localFulltextIndexService == null) return;
+        if (docIds == null || docIds.isEmpty() || docIds.size() > 200) {
+            localFulltextIndexService.rebuildAll();
+        } else {
+            localFulltextIndexService.indexDocuments(docIds);
+        }
+    }
 
     @GetMapping("/templates")
     public AjaxResult templates() {
@@ -54,7 +67,9 @@ public class MetadataController extends BaseController {
     @PostMapping("/apply")
     public AjaxResult apply(@RequestBody MetadataModels.ApplyRequest req) {
         try {
-            return success(metadataService.apply(req));
+            Object r = metadataService.apply(req);
+            reindexAfterMetadata(req.docIds);
+            return success(r);
         } catch (IllegalArgumentException e) {
             return error(e.getMessage());
         }
@@ -75,7 +90,9 @@ public class MetadataController extends BaseController {
     public AjaxResult saveRecord(@PathVariable String docId,
                                  @RequestBody MetadataModels.SaveRecordRequest req) {
         try {
-            return success(metadataService.saveRecord(docId, req));
+            Object r = metadataService.saveRecord(docId, req);
+            reindexAfterMetadata(java.util.Collections.singletonList(docId));
+            return success(r);
         } catch (IllegalArgumentException e) {
             return error(e.getMessage());
         }
@@ -112,7 +129,9 @@ public class MetadataController extends BaseController {
                                     @RequestParam("file") MultipartFile file) {
         try {
             if (file == null || file.isEmpty()) return error("导入文件为空");
-            return success(metadataService.importCatalog(templateId, file.getOriginalFilename(), file.getInputStream()));
+            Object r = metadataService.importCatalog(templateId, file.getOriginalFilename(), file.getInputStream());
+            reindexAfterMetadata(null);
+            return success(r);
         } catch (IllegalArgumentException e) {
             return error(e.getMessage());
         } catch (IOException e) {

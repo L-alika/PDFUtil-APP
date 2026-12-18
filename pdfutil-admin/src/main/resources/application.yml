@@ -21,6 +21,9 @@ pdfutil:
   license:
     public-key: ${PDFUTIL_LICENSE_PUBLIC_KEY:}
     legacy-enabled: ${PDFUTIL_LICENSE_LEGACY_ENABLED:true}
+  # 全文检索后端：local=Lucene 本地索引（桌面默认），es=Elasticsearch（可选，需自备 ES）
+  search:
+    backend: ${PDFUTIL_SEARCH_BACKEND:local}
   # PDF转换配置
   pdf:
     dataDir: ${user.home}/.pdfutil/data

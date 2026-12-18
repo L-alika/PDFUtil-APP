@@ -81,6 +81,25 @@
         </div>
       </div>
 
+      <!-- 元数据过滤 + 索引维护 -->
+      <div class="flex flex-wrap items-center gap-2 px-1 text-[12px]">
+        <input v-model="filterArchiveCode" placeholder="档号包含" class="px-2.5 py-1.5 rounded-xl bg-white border border-canvas-border outline-none w-28" @keyup.enter="handleSearch" />
+        <select v-model="filterRetention" class="px-2.5 py-1.5 rounded-xl bg-white border border-canvas-border outline-none cursor-pointer" @change="handleSearch">
+          <option value="">保管期限不限</option><option>永久</option><option>定期30年</option><option>定期10年</option>
+        </select>
+        <select v-model="filterSecurity" class="px-2.5 py-1.5 rounded-xl bg-white border border-canvas-border outline-none cursor-pointer" @change="handleSearch">
+          <option value="">密级不限</option><option>公开</option><option>内部</option><option>秘密</option><option>机密</option>
+        </select>
+        <input v-model="filterDateFrom" type="date" class="px-2.5 py-1.5 rounded-xl bg-white border border-canvas-border outline-none" @change="handleSearch" />
+        <span class="text-ink-muted">至</span>
+        <input v-model="filterDateTo" type="date" class="px-2.5 py-1.5 rounded-xl bg-white border border-canvas-border outline-none" @change="handleSearch" />
+        <button type="button" class="ml-auto px-3 py-1.5 rounded-xl bg-white border border-canvas-border hover:border-brand-200 hover:text-brand-600 cursor-pointer" :disabled="rebuilding" @click="rebuildIndex">
+          {{ rebuilding ? '索引重建中…' : '重建全文索引' }}
+        </button>
+        <span v-if="rebuildMsg" class="text-ink-muted">{{ rebuildMsg }}</span>
+      </div>
+      <p class="px-1 text-[11.5px] text-ink-muted">支持空格 AND、OR、"引号短语"；存量文档搜不到时先重建索引。</p>
+
       <!-- Search Hall Default Ready Card (Shown before search) -->
       <div v-if="!hasSearched" class="bg-white rounded-2xl shadow-craft-md p-12 text-center space-y-3 border border-canvas-border/50">
         <div class="w-14 h-14 rounded-2xl bg-canvas-bg border border-canvas-border/80 flex items-center justify-center mx-auto text-ink-secondary">
@@ -184,7 +203,7 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useDocStore } from '@/stores/doc'
-import { searchFulltext as apiSearchFulltext } from '@/api/doc'
+import { searchFulltext as apiSearchFulltext, rebuildSearchIndex, searchIndexStatus } from '@/api/doc'
 
 const route = useRoute()
 const docStore = useDocStore()
@@ -193,6 +212,37 @@ const searchQuery = ref('')
 const searchScope = ref('all')
 const hasSearched = ref(false)
 const matchedResults = ref([])
+const filterArchiveCode = ref('')
+const filterRetention = ref('')
+const filterSecurity = ref('')
+const filterDateFrom = ref('')
+const filterDateTo = ref('')
+const rebuilding = ref(false)
+const rebuildMsg = ref('')
+
+const rebuildIndex = async () => {
+  rebuilding.value = true
+  rebuildMsg.value = ''
+  try {
+    await rebuildSearchIndex()
+    const poll = async () => {
+      const res = await searchIndexStatus()
+      const p = res?.data?.progress || {}
+      if (res?.data?.rebuilding) {
+        rebuildMsg.value = `已索引 ${p.done || 0}/${p.total || 0}`
+        setTimeout(poll, 1500)
+      } else {
+        rebuilding.value = false
+        rebuildMsg.value = p.status === 'DONE' ? `索引完成 ${p.done || 0} 个文档` : '索引状态未知'
+        if (searchQuery.value.trim()) handleSearch()
+      }
+    }
+    poll()
+  } catch (e) {
+    rebuilding.value = false
+    rebuildMsg.value = '重建失败，请确认后端已启动'
+  }
+}
 
 const hotTags = ['缓存', 'MyBatis', '配租', '住房', '插件', '申请人']
 
@@ -225,9 +275,13 @@ const clearSearch = () => {
   docStore.activeHighlightKeyword = ''
 }
 
+let searchSeq = 0
 const handleSearch = async () => {
+  const seq = ++searchSeq
   const kw = searchQuery.value.trim()
-  if (!kw) {
+  const hasFilterInput = !!(filterArchiveCode.value.trim() || filterRetention.value || filterSecurity.value
+    || filterDateFrom.value || filterDateTo.value)
+  if (!kw && !hasFilterInput) {
     clearSearch()
     return
   }
@@ -243,8 +297,12 @@ const handleSearch = async () => {
 
   const hits = []
 
+  // 有元数据过滤时以服务端结果为准，本地缓存命中不做过滤会漏出不符合条件的文档
+  const hasMetaFilter = !!(filterArchiveCode.value.trim() || filterRetention.value || filterSecurity.value
+    || filterDateFrom.value || filterDateTo.value)
+
   // 1. 本地精准匹配（文件名与已缓存正文）
-  docStore.documents.forEach(doc => {
+  if (!hasMetaFilter) docStore.documents.forEach(doc => {
     if (!allowedFolderIds.includes(doc.folderId)) return
     const docName = doc.fileName || doc.name || ''
     const nameMatched = docName.toLowerCase().includes(kwLower)
@@ -275,17 +333,27 @@ const handleSearch = async () => {
   try {
     const res = await apiSearchFulltext({
       keyword: kw,
-      folderId: searchScope.value === 'all' ? 'ALL' : searchScope.value
+      archiveCode: filterArchiveCode.value.trim() || undefined,
+      retention: filterRetention.value || undefined,
+      securityLevel: filterSecurity.value || undefined,
+      docDateFrom: filterDateFrom.value || undefined,
+      docDateTo: filterDateTo.value || undefined,
+      folderId: searchScope.value === 'all' ? 'ALL' : searchScope.value,
+      pageNum: 1,
+      pageSize: 50
     })
+    if (seq !== searchSeq) return // 旧请求不覆盖新结果
     if (res && res.data && res.data.items && res.data.items.length > 0) {
       res.data.items.forEach(item => {
         const doc = docStore.documents.find(d => d.id === item.docId)
-        if (doc && !hits.some(h => h.doc.id === doc.id && h.pageIdx === (item.pageNum - 1))) {
+        if (doc && allowedFolderIds.includes(doc.folderId) && !hits.some(h => h.doc.id === doc.id && h.pageIdx === (item.pageNum - 1))) {
           hits.push({
             doc,
             pageIdx: Math.max(0, (item.pageNum || 1) - 1),
             folderName: item.folderName || getFolderName(doc.folderId),
-            snippets: [{ label: `全文正文 · 第 ${item.pageNum || 1} 页`, text: item.snippet ? item.snippet.replace(/<[^>]+>/g, '') : doc.fileName }]
+            snippets: (item.snippets && item.snippets.length
+              ? item.snippets.map(sn => ({ label: `全文正文 · 第 ${sn.pageNum} 页`, text: (sn.html || '').replace(/<[^>]+>/g, '') }))
+              : [{ label: `全文正文 · 第 ${item.pageNum || 1} 页${item.hitPages?.length > 1 ? '（命中页 ' + item.hitPages.join(',') + '）' : ''}`, text: item.snippet ? item.snippet.replace(/<[^>]+>/g, '') : doc.fileName }])
           })
         }
       })
@@ -342,7 +410,7 @@ const highlightKeywordHtml = (text, keyword) => {
   if (!text) return ''
   if (!keyword || !keyword.trim()) return escapeHtml(text)
   const kw = keyword.trim()
-  const cleanKw = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const cleanKw = escapeHtml(kw).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const escaped = escapeHtml(text)
   const regex = new RegExp(`(${cleanKw})`, 'gi')
   return escaped.replace(regex, '<mark class="ocr-mark">$1</mark>')

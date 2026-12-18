@@ -12,6 +12,7 @@ import com.pdfutil.pdf.domain.DocFolder;
 import com.pdfutil.pdf.domain.DocInfo;
 import com.pdfutil.pdf.domain.DocPage;
 import com.pdfutil.pdf.domain.DocTask;
+import com.pdfutil.pdf.search.LocalFulltextIndexService;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.rendering.PDFRenderer;
 import org.apache.pdfbox.text.PDFTextStripper;
@@ -61,6 +62,16 @@ public class DocManagementService {
 
     @Autowired
     private EsSearchService esSearchService;
+
+    @Autowired(required = false)
+    private LocalFulltextIndexService localFulltextIndexService;
+
+    @Autowired(required = false)
+    private com.pdfutil.pdf.metadata.MetadataService metadataService;
+
+    /** 全文检索后端：local=Lucene 本地索引（默认），es=Elasticsearch（可选） */
+    @org.springframework.beans.factory.annotation.Value("${pdfutil.search.backend:local}")
+    private String searchBackend;
 
     @Autowired
     private OfficePreviewService officePreviewService;
@@ -348,11 +359,16 @@ public class DocManagementService {
             docPageDao.deleteByDocId(doc.getId());
             docPageDao.batchInsert(docPages);
 
-            // 批量同步索引至 Elasticsearch
-            try {
-                esSearchService.bulkIndexDocPages(doc.getId(), doc.getFileName(), doc.getArchiveCode(), doc.getDeptId(), docPages);
-            } catch (Exception esEx) {
-                log.warn("同步至 ES 索引告警 (已保存在本地数据库): {}", esEx.getMessage());
+            // 同步全文索引：本地 Lucene 默认；ES 仅 backend=es 时写
+            if (localFulltextIndexService != null) {
+                localFulltextIndexService.indexDocument(doc.getId());
+            }
+            if ("es".equalsIgnoreCase(searchBackend)) {
+                try {
+                    esSearchService.bulkIndexDocPages(doc.getId(), doc.getFileName(), doc.getArchiveCode(), doc.getDeptId(), docPages);
+                } catch (Exception esEx) {
+                    log.warn("同步至 ES 索引告警 (已保存在本地数据库): {}", esEx.getMessage());
+                }
             }
 
             // 如果原本是 PDF，直接复用原件为预览件；若是其他类型，则上传转换好的双层件
@@ -396,14 +412,61 @@ public class DocManagementService {
      * 全文关键词检索（优先走 Elasticsearch 毫秒级分词引擎，自动降级支持本地正文精准检索）
      */
     public Map<String, Object> searchFulltext(String keyword, String archiveCode, String folderId, int pageNum, int pageSize) {
-        // 1. 尝试 ES 检索
-        try {
-            Map<String, Object> esResult = esSearchService.search(keyword, archiveCode, null, pageNum, pageSize);
-            if (esResult != null && esResult.containsKey("total") && ((Number) esResult.get("total")).intValue() > 0) {
-                return esResult;
+        return searchFulltext(keyword, archiveCode, folderId, null, pageNum, pageSize);
+    }
+
+    public Map<String, Object> searchFulltext(String keyword, String archiveCode, String folderId,
+                                              Map<String, String> filters, int pageNum, int pageSize) {
+        pageNum = Math.min(Math.max(pageNum, 1), 100000);
+        pageSize = Math.min(Math.max(pageSize, 1), 200);
+        Map<String, String> f = new HashMap<>();
+        if (filters != null) f.putAll(filters);
+        if (archiveCode != null) f.put("archiveCode", archiveCode);
+        if (folderId != null && !"ALL".equalsIgnoreCase(folderId)) f.put("folderId", folderId);
+
+        // 1. 默认本地 Lucene 索引；backend=es 时优先 ES
+        if ("es".equalsIgnoreCase(searchBackend)) {
+            try {
+                Map<String, Object> esResult = esSearchService.search(keyword, archiveCode, null, pageNum, pageSize);
+                if (esResult != null && esResult.containsKey("total") && ((Number) esResult.get("total")).intValue() > 0) {
+                    esResult.put("backend", "es");
+                    // ES 查询未含元数据过滤，返回前按著录过滤，避免不符合条件的结果露出
+                    if (metadataService != null && esResult.get("items") instanceof List) {
+                        @SuppressWarnings("unchecked")
+                        List<Map<String, Object>> items = (List<Map<String, Object>>) esResult.get("items");
+                        items.removeIf(item -> {
+                            Map<String, String> mv = metadataService.valuesByDocIds(
+                                    Collections.singletonList(String.valueOf(item.get("docId"))))
+                                    .get(String.valueOf(item.get("docId")));
+                            if (mv == null) mv = Collections.emptyMap();
+                            if (!matchFilter(mv.get("retention"), f.get("retention"))) return true;
+                            if (!matchFilter(mv.get("securityLevel"), f.get("securityLevel"))) return true;
+                            String dd = mv.get("docDate");
+                            if (f.get("docDateFrom") != null && (dd == null || dd.compareTo(f.get("docDateFrom")) < 0)) return true;
+                            return f.get("docDateTo") != null && (dd == null || dd.compareTo(f.get("docDateTo")) > 0);
+                        });
+                        esResult.put("total", items.size());
+                    }
+                    return esResult;
+                }
+            } catch (Exception e) {
+                log.debug("ES 检索异常，使用本地检索降级: {}", e.getMessage());
             }
-        } catch (Exception e) {
-            log.debug("ES 检索异常，使用本地检索降级: {}", e.getMessage());
+        }
+        // ES 未配置/异常/无结果时同样走本地索引（配置错误不静默降级为不完整扫描）
+        if (localFulltextIndexService != null && localFulltextIndexService.isAvailable()) {
+            try {
+                Map<String, Object> local = localFulltextIndexService.search(keyword, f, pageNum, pageSize);
+                // 索引有内容时结果权威（含合法 0 命中、纯过滤查询）；
+                // 索引为空（存量未建）才降级正文扫描
+                Object indexed = local.get("indexedPages");
+                if (((Number) local.get("total")).intValue() > 0
+                        || (indexed instanceof Number && ((Number) indexed).intValue() > 0)) {
+                    return local;
+                }
+            } catch (Exception e) {
+                log.warn("本地全文索引检索异常，降级正文扫描（可重建索引）: {}", e.getMessage());
+            }
         }
 
         // 2. 本地降级检索
@@ -412,7 +475,9 @@ public class DocManagementService {
         fallbackResult.put("total", 0);
         fallbackResult.put("items", hitList);
 
-        if ((keyword == null || keyword.trim().isEmpty()) && (archiveCode == null || archiveCode.trim().isEmpty())) {
+        boolean hasFilter = f.values().stream().anyMatch(v -> v != null && !v.trim().isEmpty());
+        if ((keyword == null || keyword.trim().isEmpty())
+                && (archiveCode == null || archiveCode.trim().isEmpty()) && !hasFilter) {
             return fallbackResult;
         }
 
@@ -432,6 +497,18 @@ public class DocManagementService {
                 if (doc.getArchiveCode() == null || !doc.getArchiveCode().contains(archiveCode.trim())) {
                     continue;
                 }
+            }
+
+            // 元数据过滤（降级路径同样生效，避免索引为空时过滤失效）
+            if (metadataService != null) {
+                Map<String, String> mv = metadataService.valuesByDocIds(
+                        Collections.singletonList(doc.getId())).get(doc.getId());
+                if (mv == null) mv = Collections.emptyMap();
+                if (!matchFilter(mv.get("retention"), f.get("retention"))) continue;
+                if (!matchFilter(mv.get("securityLevel"), f.get("securityLevel"))) continue;
+                String dd = mv.get("docDate");
+                if (f.get("docDateFrom") != null && (dd == null || dd.isEmpty() || dd.compareTo(f.get("docDateFrom")) < 0)) continue;
+                if (f.get("docDateTo") != null && (dd == null || dd.isEmpty() || dd.compareTo(f.get("docDateTo")) > 0)) continue;
             }
 
             DocFolder folder = doc.getFolderId() != null ? docFolderDao.findById(doc.getFolderId()) : null;
@@ -454,12 +531,14 @@ public class DocManagementService {
                     String before = raw.substring(start, idx);
                     String match = raw.substring(idx, idx + kw.length());
                     String after = raw.substring(idx + kw.length(), end);
-                    item.put("snippet", (start > 0 ? "..." : "") + before + "<span class=\"search-hit-keyword\">" + match + "</span>" + after + (end < raw.length() ? "..." : ""));
+                    item.put("snippet", (start > 0 ? "..." : "") + LocalFulltextIndexService.escapeHtml(before)
+                            + "<em>" + LocalFulltextIndexService.escapeHtml(match) + "</em>"
+                            + LocalFulltextIndexService.escapeHtml(after) + (end < raw.length() ? "..." : ""));
                 } else {
-                    item.put("snippet", raw.length() > 100 ? raw.substring(0, 100) + "..." : raw);
+                    item.put("snippet", LocalFulltextIndexService.escapeHtml(raw.length() > 100 ? raw.substring(0, 100) + "..." : raw));
                 }
             } else {
-                item.put("snippet", raw != null && raw.length() > 100 ? raw.substring(0, 100) + "..." : raw);
+                item.put("snippet", raw != null ? LocalFulltextIndexService.escapeHtml(raw.length() > 100 ? raw.substring(0, 100) + "..." : raw) : "");
             }
             hitList.add(item);
         }
@@ -467,7 +546,7 @@ public class DocManagementService {
         int total = hitList.size();
         fallbackResult.put("total", total);
 
-        int fromIndex = (Math.max(1, pageNum) - 1) * pageSize;
+        int fromIndex = (int) Math.min((long) (pageNum - 1) * pageSize, Integer.MAX_VALUE);
         if (fromIndex >= total) {
             fallbackResult.put("items", Collections.emptyList());
         } else {
@@ -476,6 +555,11 @@ public class DocManagementService {
         }
 
         return fallbackResult;
+    }
+
+    private boolean matchFilter(String value, String filter) {
+        if (filter == null || filter.trim().isEmpty() || "ALL".equalsIgnoreCase(filter.trim())) return true;
+        return filter.trim().equals(value);
     }
 
     /**
