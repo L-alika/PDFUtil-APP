@@ -2,6 +2,7 @@ import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import NProgress from 'nprogress'
 import 'nprogress/nprogress.css'
+import { promptLocalToken, getLocalToken, TOKEN_HEADER } from '@/utils/localToken'
 
 // 创建axios实例
 const service = axios.create({
@@ -13,6 +14,10 @@ const service = axios.create({
 service.interceptors.request.use(
   config => {
     NProgress.start()
+    const token = getLocalToken()
+    if (token) {
+      config.headers[TOKEN_HEADER] = token
+    }
     return config
   },
   error => {
@@ -48,7 +53,13 @@ service.interceptors.response.use(
     if (error.response) {
       switch (error.response.status) {
         case 401:
-          ElMessage.error('未授权，请重新登录')
+          // 服务器启用了访问令牌：提示输入并保存，刷新后生效
+          if (promptLocalToken()) {
+            ElMessage.success('访问令牌已保存，正在刷新页面')
+            setTimeout(() => window.location.reload(), 500)
+          } else {
+            ElMessage.error('未授权：缺少或无效的访问令牌')
+          }
           break
         case 403:
           ElMessage.error('拒绝访问')

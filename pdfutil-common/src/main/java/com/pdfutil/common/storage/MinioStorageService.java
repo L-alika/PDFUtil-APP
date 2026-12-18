@@ -48,6 +48,12 @@ public class MinioStorageService {
             return;
         }
 
+        if (isBlank(minioProperties.getAccessKey()) || isBlank(minioProperties.getSecretKey())) {
+            // 不再使用硬编码默认凭据：启用 MinIO 必须通过环境变量注入
+            log.error("MinIO 已启用但未配置访问凭据（请设置 MINIO_ACCESS_KEY / MINIO_SECRET_KEY 环境变量），降级为本地文件存储");
+            return;
+        }
+
         try {
             this.minioClient = MinioClient.builder()
                     .endpoint(minioProperties.getEndpoint())
@@ -66,15 +72,66 @@ public class MinioStorageService {
 
     /**
      * 获取本地磁盘存储文件句柄
+     *
+     * bucketName/objectName 可能包含客户端输入，必须校验：
+     * 拒绝空值、绝对路径、盘符与 ".." 路径段，并用 canonical path
+     * 确认最终路径仍在本地存储根目录之内，防止路径穿越读写任意文件。
+     *
+     * @throws IllegalArgumentException 路径不合法或试图穿越存储根目录
      */
     public File getLocalFile(String bucketName, String objectName) {
-        String safePath = objectName.replace('/', File.separatorChar).replace('\\', File.separatorChar);
-        File target = new File(localStorageBase + File.separator + bucketName + File.separator + safePath);
-        File parent = target.getParentFile();
-        if (parent != null && !parent.exists()) {
-            parent.mkdirs();
+        validateBucketName(bucketName);
+        String normalized = validateObjectName(objectName);
+        try {
+            File bucketDir = new File(localStorageBase, bucketName).getCanonicalFile();
+            File target = new File(bucketDir, normalized.replace('/', File.separatorChar)).getCanonicalFile();
+            String bucketPath = bucketDir.getPath();
+            if (!target.getPath().equals(bucketPath)
+                    && !target.getPath().startsWith(bucketPath + File.separator)) {
+                throw new IllegalArgumentException("非法存储路径: " + objectName);
+            }
+            File parent = target.getParentFile();
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs();
+            }
+            return target;
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("非法存储路径: " + objectName, e);
         }
-        return target;
+    }
+
+    private void validateBucketName(String bucketName) {
+        if (bucketName == null || !bucketName.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+                || bucketName.contains("..")) {
+            throw new IllegalArgumentException("非法存储桶名称: " + bucketName);
+        }
+    }
+
+    /**
+     * 校验对象名并返回以 / 分隔的规范化相对路径。
+     * 拒绝绝对路径、Windows 盘符、空段与 ".." 段。
+     */
+    private String validateObjectName(String objectName) {
+        if (objectName == null || objectName.trim().isEmpty()) {
+            throw new IllegalArgumentException("存储对象名不能为空");
+        }
+        String normalized = objectName.replace('\\', '/').trim();
+        if (normalized.startsWith("/") || normalized.matches("^[A-Za-z]:.*")) {
+            throw new IllegalArgumentException("非法存储路径: " + objectName);
+        }
+        for (String segment : normalized.split("/")) {
+            if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment)
+                    || segment.matches(".*[\\p{Cntrl}].*")) {
+                throw new IllegalArgumentException("非法存储路径: " + objectName);
+            }
+        }
+        return normalized;
+    }
+
+    private boolean isBlank(String value) {
+        return value == null || value.trim().isEmpty();
     }
 
     /**
@@ -101,6 +158,13 @@ public class MinioStorageService {
      */
     public boolean uploadFile(String bucketName, String objectName, File file, String contentType) {
         if (file == null || !file.exists()) {
+            return false;
+        }
+        try {
+            validateBucketName(bucketName);
+            validateObjectName(objectName);
+        } catch (IllegalArgumentException e) {
+            log.warn("拒绝非法存储路径上传: {}/{}", bucketName, objectName);
             return false;
         }
 
@@ -177,6 +241,13 @@ public class MinioStorageService {
      * 获取存储对象的输入流 (优先从 MinIO 获取，失败时自动从本地磁盘读取)
      */
     public InputStream getObjectStream(String bucketName, String objectName) {
+        try {
+            validateBucketName(bucketName);
+            validateObjectName(objectName);
+        } catch (IllegalArgumentException e) {
+            log.warn("拒绝非法存储路径读取: {}/{}", bucketName, objectName);
+            return null;
+        }
         if (minioClient != null) {
             try {
                 return minioClient.getObject(
@@ -207,6 +278,13 @@ public class MinioStorageService {
      * 获取带有过期时间的预签名 URL（MinIO 在线时直接生成；离线时返回 null 引导走系统后端流式分发）
      */
     public String getPresignedUrl(String bucketName, String objectName, int expiryHours) {
+        try {
+            validateBucketName(bucketName);
+            validateObjectName(objectName);
+        } catch (IllegalArgumentException e) {
+            log.warn("拒绝非法存储路径预签名: {}/{}", bucketName, objectName);
+            return null;
+        }
         if (minioClient != null) {
             try {
                 return minioClient.getPresignedObjectUrl(
@@ -228,6 +306,13 @@ public class MinioStorageService {
      * 删除存储对象
      */
     public boolean removeObject(String bucketName, String objectName) {
+        try {
+            validateBucketName(bucketName);
+            validateObjectName(objectName);
+        } catch (IllegalArgumentException e) {
+            log.warn("拒绝非法存储路径删除: {}/{}", bucketName, objectName);
+            return false;
+        }
         boolean removed = false;
         if (minioClient != null) {
             try {
@@ -254,6 +339,12 @@ public class MinioStorageService {
      * 判断对象是否存在
      */
     public boolean exists(String bucketName, String objectName) {
+        try {
+            validateBucketName(bucketName);
+            validateObjectName(objectName);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
         if (minioClient != null) {
             try {
                 minioClient.statObject(

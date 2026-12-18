@@ -5,6 +5,12 @@ const fs = require('fs');
 const iconv = require('iconv-lite');
 const https = require('https');
 const http = require('http');
+const crypto = require('crypto');
+
+// 本机访问令牌：每次启动随机生成，注入 Java 后端环境变量，
+// 文档/授权生成/解绑接口要求携带该令牌，防止局域网设备与
+// 浏览器中任意网页跨域调用本机后端。令牌不落盘、不写日志。
+const LOCAL_TOKEN = crypto.randomBytes(32).toString('hex');
 
 let javaProcess = null;
 let mainWindow = null;
@@ -501,6 +507,7 @@ function startJavaBackend() {
             'RAPIDOCR_MODEL_DIR': path.join(modelsPath, 'rapidocr'),
             'PYTHON_PATH': pythonPath,
             'PYTHONIOENCODING': 'utf-8',
+            'PDFUTIL_LOCAL_TOKEN': LOCAL_TOKEN,
             'JAVA_TOOL_OPTIONS': '-Dfile.encoding=UTF-8',
             // 解决 OpenMP 多次加载问题
             'KMP_DUPLICATE_LIB_OK': 'TRUE',
@@ -961,6 +968,11 @@ async function downloadFile(url, saveDir, filename) {
 
 ipcMain.handle('get-app-version', () => {
     return app.getVersion();
+});
+
+// 渲染进程调用受保护接口（如解绑授权）时获取本机访问令牌
+ipcMain.handle('get-local-token', () => {
+    return LOCAL_TOKEN;
 });
 
 ipcMain.handle('read-logs', (event, maxLines) => {

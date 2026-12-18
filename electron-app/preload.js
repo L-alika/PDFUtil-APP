@@ -16,6 +16,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // 获取应用版本
     getAppVersion: () => ipcRenderer.invoke('get-app-version'),
 
+    // 获取本机访问令牌（调用受保护后端接口时带 X-PDFUtil-Token 头）
+    getLocalToken: () => ipcRenderer.invoke('get-local-token'),
+
     // 读取应用日志
     readLogs: (maxLines) => ipcRenderer.invoke('read-logs', maxLines),
 

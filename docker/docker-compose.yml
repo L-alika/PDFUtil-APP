@@ -1,4 +1,14 @@
 # PDF 转换系统 Docker Compose 配置 - 离线部署版本
+#
+# 安全说明（部署前必读）：
+# - 本文件不再硬编码任何口令。启动前必须先设置环境变量（必填，缺失时
+#   docker compose 会直接报错退出），例如复制 docker/.env.example 为
+#   docker/.env 并填入强口令（.env 已被 .gitignore 忽略，切勿提交到仓库）：
+#     MYSQL_ROOT_PASSWORD= # MySQL root 口令（必填）
+#     REDIS_PASSWORD=      # Redis 口令（必填）
+#     PDFUTIL_LOCAL_TOKEN= # 文档接口本地鉴权令牌（必填，随机强令牌）
+# - 3306/6379/8080 仅绑定 127.0.0.1（loopback），不对外暴露；如需远程访问，
+#   请通过 SSH 隧道 / 反向代理 + 鉴权，不要直接改回 0.0.0.0。
 version: '3.8'
 
 services:
@@ -9,7 +19,7 @@ services:
     build:
       context: ./mysql
     ports:
-      - "3306:3306"
+      - "127.0.0.1:3306:3306"
     volumes:
       - ./mysql/conf:/etc/mysql/conf.d
       - ./mysql/logs:/logs
@@ -24,7 +34,7 @@ services:
         ]
     environment:
       MYSQL_DATABASE: 'ry-vue'
-      MYSQL_ROOT_PASSWORD: pdfutil123456
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:?请设置MYSQL_ROOT_PASSWORD}"
     networks:
       - pdfutil-net
 
@@ -33,11 +43,12 @@ services:
     container_name: pdfutil-redis
     image: redis:6.2-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - ./redis/conf/redis.conf:/usr/local/etc/redis/redis.conf
       - ./redis/data:/data
-    command: redis-server /usr/local/etc/redis/redis.conf
+    # 命令行参数在配置文件之后，--requirepass 会覆盖 redis.conf 中的同名配置
+    command: redis-server /usr/local/etc/redis/redis.conf --requirepass "${REDIS_PASSWORD:?请设置REDIS_PASSWORD}"
     networks:
       - pdfutil-net
 
@@ -48,7 +59,7 @@ services:
       context: ..
       dockerfile: docker/Dockerfile
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - ./upload:/opt/pdfutil/pdf/upload
       - ./output:/opt/pdfutil/pdf/output
@@ -57,6 +68,11 @@ services:
       - SPRING_PROFILES_ACTIVE=prod
       - LIBREOFFICE_PATH=/usr/bin/libreoffice
       - JAVA_OPTS=-Xmx3g -Xms2g
+      # 容器内必须监听所有网卡，宿主机 127.0.0.1 端口映射才能转发进来；
+      # 对外暴露面由上面的 ports 绑定 127.0.0.1 控制，不要改 ports 的绑定地址。
+      - SERVER_ADDRESS=0.0.0.0
+      # 文档接口本地鉴权令牌（必填）：调用方需携带该令牌，请使用随机强令牌，勿提交到仓库。
+      - "PDFUTIL_LOCAL_TOKEN=${PDFUTIL_LOCAL_TOKEN:?请设置PDFUTIL_LOCAL_TOKEN}"
     deploy:
       resources:
         limits:
