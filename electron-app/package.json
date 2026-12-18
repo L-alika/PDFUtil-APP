@@ -6,10 +6,11 @@
   "scripts": {
     "start": "chcp 65001 >nul 2>&1 && electron .",
     "build": "electron-builder",
-    "build:win": "npm run generate-icons && electron-builder --win --x64",
+    "build:win": "npm run generate-icons && electron-builder --win nsis --x64",
     "build:mac": "electron-builder --mac",
     "build:linux": "electron-builder --linux",
-    "generate-icons": "node scripts/generate-icon.js && node scripts/convert-to-ico.mjs"
+    "generate-icons": "node scripts/generate-icon.js && node scripts/convert-to-ico.mjs",
+    "build:win:dir": "npm run generate-icons && electron-builder --win dir --x64"
   },
   "author": "Alika",
   "license": "MIT",
@@ -54,14 +55,41 @@
     "win": {
       "target": [
         {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
           "target": "dir",
           "arch": [
             "x64"
           ]
         }
       ],
+      "extraResources": [
+        {
+          "from": "embedded",
+          "to": "embedded",
+          "filter": [
+            "**/*",
+            "!.gitkeep"
+          ]
+        },
+        {
+          "from": "deploy-package",
+          "to": "deploy-package",
+          "filter": [
+            "**/*.whl",
+            "**/*.bat",
+            "**/*.py",
+            "**/*.txt"
+          ]
+        }
+      ],
       "icon": "assets/icon.ico",
-      "sign": null
+      "sign": null,
+      "artifactName": "PDFUtil-Setup-${version}.${ext}"
     },
     "mac": {
       "target": "dmg",
@@ -80,7 +108,12 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "格式转换工具",
-      "include": "installer.nsh"
+      "include": "installer.nsh",
+      "perMachine": true,
+      "allowElevation": true,
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false,
+      "uninstallDisplayName": "格式转换工具 ${version}"
     }
   }
 }

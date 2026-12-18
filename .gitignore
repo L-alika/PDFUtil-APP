@@ -165,4 +165,5 @@ nul
 # Electron 内嵌第三方安装包（JDK/LibreOffice/Python/Ghostscript 等，体积大且超 GitHub 100MB 限制）
 # 如需分发，请从各官方渠道单独下载放入 electron-app/embedded/
 ######################################################################
-electron-app/embedded/
+electron-app/embedded/*
+!electron-app/embedded/.gitkeep

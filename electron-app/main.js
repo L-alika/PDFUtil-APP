@@ -334,6 +334,21 @@ function createLicenseWindow() {
     });
 }
 
+
+// 在 base 目录下查找第一个以 prefix 开头、且含 subPath 的子目录，返回 subPath 完整路径
+function findSubDirPath(base, prefix, subPath) {
+    try {
+        if (!fs.existsSync(base)) return null;
+        for (const entry of fs.readdirSync(base, { withFileTypes: true })) {
+            if (entry.isDirectory() && entry.name.startsWith(prefix)) {
+                const candidate = path.join(base, entry.name, subPath);
+                if (fs.existsSync(candidate)) return candidate;
+            }
+        }
+    } catch (e) { /* 忽略无权限等情况，继续其他候选路径 */ }
+    return null;
+}
+
 // 查找 Python 可执行文件路径
 function findPythonPath() {
     const possiblePaths = [
@@ -430,11 +445,14 @@ function startJavaBackend() {
         // 构建增强的 PATH 环境变量
         const extraPaths = [];
 
-        // 添加 Poppler 路径
-        const popplerPath = 'C:\\Program Files\\PDFUtil\\poppler-25.12.0\\Library\\bin';
-        if (fs.existsSync(popplerPath)) {
-            extraPaths.push(popplerPath);
-            log(`添加 Poppler 到 PATH: ${popplerPath}`);
+        // 添加 Poppler 路径：优先安装目录 resources/embedded 下解压的版本，
+        // 兼容旧 bat 安装位置 C:\\Program Files\\PDFUtil\\poppler-*
+        const popplerBin =
+            findSubDirPath(path.join(getResourcePath(), 'embedded'), 'poppler-', path.join('Library', 'bin')) ||
+            findSubDirPath('C:\\Program Files\\PDFUtil', 'poppler-', path.join('Library', 'bin'));
+        if (popplerBin) {
+            extraPaths.push(popplerBin);
+            log(`添加 Poppler 到 PATH: ${popplerBin}`);
         }
 
         // 添加 Ghostscript 路径
@@ -458,6 +476,10 @@ function startJavaBackend() {
         const javaPaths = [
             path.join(getResourcePath(), 'jre', 'bin'),
             path.join(getResourcePath(), 'embedded', 'jre', 'bin'),
+            // 安装器把 JDK zip 解压到 resources/embedded/jdk-* 下
+            findSubDirPath(path.join(getResourcePath(), 'embedded'), 'jdk-', 'bin'),
+            // 兼容旧 bat 安装位置
+            findSubDirPath('C:\\Program Files\\PDFUtil', 'jdk-', 'bin'),
             process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin') : '',
             'C:\\Program Files\\Java\\jdk-11\\bin',
             'C:\\Program Files\\Eclipse Adoptium\\jdk-11\\bin',

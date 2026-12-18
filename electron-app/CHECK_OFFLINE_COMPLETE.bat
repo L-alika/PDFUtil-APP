@@ -115,8 +115,9 @@ if %MISSING_COUNT% EQU 0 (
     echo.
     echo 可以完全离线安装，无需联网。
     echo.
-    echo 运行安装命令:
-    echo   Install.bat
+    echo 构建安装程序:
+    echo   cd electron-app ^&^& npm run build:win
+    echo 产物: electron-app\dist\PDFUtil-Setup-^<version^>.exe
 ) else (
     echo [WARN] 发现 %MISSING_COUNT% 个缺失文件
     echo.
