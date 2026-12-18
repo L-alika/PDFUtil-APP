@@ -154,9 +154,24 @@ public class MinioStorageService {
     }
 
     /**
-     * 上传本地文件到存储系统 (MinIO + 本地磁盘双轨)
+     * 上传本地文件到存储系统 (MinIO + 本地磁盘双轨)。
+     * 本地副本或 MinIO 任一成功即返回 true（降级语义，调用方不区分）。
      */
     public boolean uploadFile(String bucketName, String objectName, File file, String contentType) {
+        return uploadFileInternal(bucketName, objectName, file, contentType, false);
+    }
+
+    /**
+     * 严格上传：本地副本必须写入，且 MinIO 在线时对象必须上传成功才返回 true；
+     * MinIO 未启用/离线降级时只要求本地副本。用于覆盖已有对象等
+     * 「同步失败不能报成功」的场景，避免预览/下载仍读到旧对象。
+     */
+    public boolean uploadFileStrict(String bucketName, String objectName, File file, String contentType) {
+        return uploadFileInternal(bucketName, objectName, file, contentType, true);
+    }
+
+    private boolean uploadFileInternal(String bucketName, String objectName, File file,
+                                       String contentType, boolean requireObjectStorage) {
         if (file == null || !file.exists()) {
             return false;
         }
@@ -196,6 +211,9 @@ public class MinioStorageService {
             }
         }
 
+        if (requireObjectStorage) {
+            return localSaved && (minioClient == null || minioSaved);
+        }
         return localSaved || minioSaved;
     }
 

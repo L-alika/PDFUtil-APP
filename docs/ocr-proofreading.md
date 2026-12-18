@@ -51,6 +51,14 @@ sidecar `<pdf>.ocr.json`：
 `overwrite` 先备份 `<name>.bak-<时间戳>.pdf` 再覆盖，文件被占用时报错且备份保留；
 `new` 生成 `<name>-proofread.pdf` 并复制 sidecar。
 
+存储同步：本地文件只是文档存储镜像。`overwrite` 把备份与重建结果上传回原
+文档的桶/对象名，`new` 按上传模式（raw + preview 双对象）存入文档存储并
+新建文档记录（响应带新 `docId`），产物可在文档列表预览/下载/继续校对；
+同步失败报错不报假成功。sidecar 保存/重 OCR/重建时同步为
+`<pdf对象名>.ocr.json`，本地缺失时自动从文档存储恢复。单页重新 OCR 用
+sidecar 存的 `sourceDpi` 渲染，保证坐标与 `sourceDpi` 一致；整档或无
+sidecar 时用配置 DPI 并写回。
+
 ## 配置
 
 ```yaml

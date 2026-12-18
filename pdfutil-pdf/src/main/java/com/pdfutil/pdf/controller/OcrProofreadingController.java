@@ -20,7 +20,6 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import javax.servlet.http.HttpServletResponse;
-import java.io.File;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -112,9 +111,12 @@ public class OcrProofreadingController extends BaseController {
             if (!"new".equals(mode) && !"overwrite".equals(mode)) {
                 return AjaxResult.error("mode 只支持 new/overwrite");
             }
-            File out = proofreadingService.rebuildPdf(docId, mode);
+            OcrProofreadingService.RebuildResult rebuilt =
+                    proofreadingService.rebuildPdf(docId, mode);
             Map<String, Object> result = new HashMap<>();
-            result.put("fileName", out.getName());
+            result.put("fileName", rebuilt.fileName);
+            // new 为新建文档 id（已存入文档存储，可在文档列表预览/下载），overwrite 为原 id
+            result.put("docId", rebuilt.docId);
             result.put("mode", mode);
             return AjaxResult.success(result);
         } catch (Exception e) {

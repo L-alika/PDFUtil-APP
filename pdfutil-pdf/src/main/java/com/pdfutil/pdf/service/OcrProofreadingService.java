@@ -22,17 +22,21 @@ import java.awt.image.BufferedImage;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.text.SimpleDateFormat;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -73,37 +77,111 @@ public class OcrProofreadingService {
 
     // ---------------- 文档与文件定位 ----------------
 
-    /** 文档对应的本地双层 PDF（优先预览 PDF，其次原始 PDF）。 */
-    public File resolvePdfFile(String docId) {
+    /**
+     * 文档 PDF 的存储定位：本地镜像文件 + 其对应的存储桶/对象名。
+     * MinIO 部署下预览/下载读的是对象存储，本地文件只是镜像，
+     * 重建等写操作必须按 bucket/objectName 同步回存储系统，
+     * 只写本地会让用户仍拿到旧对象。
+     */
+    static final class ResolvedPdf {
+        final DocInfo doc;
+        final String bucket;
+        final String objectName;
+        final File file;
+
+        ResolvedPdf(DocInfo doc, String bucket, String objectName, File file) {
+            this.doc = doc;
+            this.bucket = bucket;
+            this.objectName = objectName;
+            this.file = file;
+        }
+    }
+
+    /** 重建结果：本地文件 + 产物所属文档（new 为新建文档，overwrite 为原文档）。 */
+    public static final class RebuildResult {
+        public final File file;
+        public final String docId;
+        public final String fileName;
+
+        RebuildResult(File file, String docId, String fileName) {
+            this.file = file;
+            this.docId = docId;
+            this.fileName = fileName;
+        }
+    }
+
+    /** 定位文档 PDF（优先预览 PDF，其次原始 PDF），同时保留存储桶/对象名。 */
+    ResolvedPdf resolvePdf(String docId) {
         DocInfo doc = docInfoDao.findById(docId);
         if (doc == null) {
             throw new IllegalArgumentException("文档不存在: " + docId);
         }
-        File file = null;
         if (doc.getPreviewPdfPath() != null && !doc.getPreviewPdfPath().isEmpty()) {
-            file = minioStorageService.getLocalFile(
-                    minioStorageService.getMinioProperties().getBucketPreview(), doc.getPreviewPdfPath());
+            String bucket = minioStorageService.getMinioProperties().getBucketPreview();
+            File file = minioStorageService.getLocalFile(bucket, doc.getPreviewPdfPath());
+            if (file.exists()) {
+                return new ResolvedPdf(doc, bucket, doc.getPreviewPdfPath(), file);
+            }
         }
-        if ((file == null || !file.exists()) && "pdf".equalsIgnoreCase(doc.getFileExt())
-                && doc.getRawStoragePath() != null) {
-            file = minioStorageService.getLocalFile(
-                    minioStorageService.getMinioProperties().getBucketRaw(), doc.getRawStoragePath());
+        if ("pdf".equalsIgnoreCase(doc.getFileExt()) && doc.getRawStoragePath() != null) {
+            String bucket = minioStorageService.getMinioProperties().getBucketRaw();
+            File file = minioStorageService.getLocalFile(bucket, doc.getRawStoragePath());
+            if (file.exists()) {
+                return new ResolvedPdf(doc, bucket, doc.getRawStoragePath(), file);
+            }
         }
-        if (file == null || !file.exists()) {
-            throw new IllegalStateException("未找到文档的本地 PDF 文件，请先完成转换/预览生成");
-        }
-        return file;
+        throw new IllegalStateException("未找到文档的本地 PDF 文件，请先完成转换/预览生成");
+    }
+
+    /** 文档对应的本地双层 PDF（优先预览 PDF，其次原始 PDF）。 */
+    public File resolvePdfFile(String docId) {
+        return resolvePdf(docId).file;
     }
 
     public static File sidecarFile(File pdfFile) {
         return new File(pdfFile.getParentFile(), pdfFile.getName() + ".ocr.json");
     }
 
+    /**
+     * sidecar 本地文件；本地缺失时尝试从文档存储拉取
+     * （对象名 {@code <pdf对象名>.ocr.json}，保存/重 OCR/重建时同步上传），
+     * 使 MinIO 部署下换节点或本地镜像清理后校对数据仍可恢复。
+     */
+    private File ensureLocalSidecar(ResolvedPdf resolved) {
+        File sidecar = sidecarFile(resolved.file);
+        if (!sidecar.exists()) {
+            try (InputStream in = minioStorageService.getObjectStream(
+                    resolved.bucket, resolved.objectName + ".ocr.json")) {
+                if (in != null) {
+                    Files.copy(in, sidecar.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    log.info("OCR 校对 sidecar 已从文档存储恢复: {}/{}",
+                            resolved.bucket, resolved.objectName + ".ocr.json");
+                }
+            } catch (Exception e) {
+                log.warn("从文档存储恢复 sidecar 失败: {}/{}, 原因: {}",
+                        resolved.bucket, resolved.objectName + ".ocr.json", e.getMessage());
+            }
+        }
+        return sidecar;
+    }
+
+    /** sidecar 同步上传到文档存储（尽力而为，失败只告警，本地副本仍为准）。 */
+    private void syncSidecarToStorage(String bucket, String objectName, File sidecar) {
+        if (sidecar == null || !sidecar.exists()) {
+            return;
+        }
+        boolean ok = minioStorageService.uploadFile(
+                bucket, objectName + ".ocr.json", sidecar, "application/json");
+        if (!ok) {
+            log.warn("OCR 校对 sidecar 同步到文档存储失败: {}/{}", bucket, objectName + ".ocr.json");
+        }
+    }
+
     // ---------------- 读取 / 保存校对数据 ----------------
 
     /** 读取 sidecar；不存在返回 null（前端提示重新 OCR）。 */
     public ObjectNode loadProofData(String docId) throws IOException {
-        File sidecar = sidecarFile(resolvePdfFile(docId));
+        File sidecar = ensureLocalSidecar(resolvePdf(docId));
         if (!sidecar.exists()) {
             return null;
         }
@@ -119,8 +197,8 @@ public class OcrProofreadingService {
      * 防止前端篡改坐标。baseUpdatedAt 与存储不一致时报冲突。
      */
     public synchronized ObjectNode saveCorrections(String docId, JsonNode body) throws IOException {
-        File pdf = resolvePdfFile(docId);
-        File sidecar = sidecarFile(pdf);
+        ResolvedPdf resolved = resolvePdf(docId);
+        File sidecar = ensureLocalSidecar(resolved);
         if (!sidecar.exists()) {
             throw new IllegalStateException("尚无 OCR 校对数据，请先重新 OCR");
         }
@@ -160,6 +238,7 @@ public class OcrProofreadingService {
         }
         stored.put("updatedAt", LocalDateTime.now().toString());
         writeAtomically(sidecar, MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(stored));
+        syncSidecarToStorage(resolved.bucket, resolved.objectName, sidecar);
         log.info("OCR 校对保存 docId={} 修改行数={}", docId, changed);
         return stored;
     }
@@ -167,11 +246,27 @@ public class OcrProofreadingService {
     // ---------------- 重新 OCR（老文档无 sidecar） ----------------
 
     /**
-     * 对整档重新 OCR 生成校对数据。pageIndex >= 0 时只重跑该页并合并进现有数据
-     * （无现有数据时先整档生成再替换该页不成立，直接整档）。
+     * 对整档重新 OCR 生成校对数据。pageIndex >= 0 且已有 sidecar 时只重跑该页
+     * 并合并进现有数据；无现有数据时直接整档生成。
+     *
+     * DPI 一致性：bbox 是渲染像素坐标，重建按 sidecar 的 sourceDpi 换算。
+     * 单页重跑必须用 sidecar 存的 sourceDpi 渲染，否则新页坐标与 sourceDpi
+     * 不匹配、文本层偏移缩放；整档（或无 sidecar）用配置 proofDpi 并写回。
      */
     public synchronized ObjectNode reOcr(String docId, int pageIndex) throws Exception {
-        File pdf = resolvePdfFile(docId);
+        ResolvedPdf resolved = resolvePdf(docId);
+        File pdf = resolved.file;
+        File sidecar = ensureLocalSidecar(resolved);
+        ObjectNode existing = null;
+        if (pageIndex >= 0 && sidecar.exists()) {
+            JsonNode node = MAPPER.readTree(sidecar);
+            if (node.isObject()) {
+                existing = (ObjectNode) node;
+            }
+        }
+        boolean singlePage = existing != null;
+        int storedDpi = singlePage ? existing.path("sourceDpi").asInt(0) : 0;
+        int renderDpi = storedDpi > 0 ? storedDpi : proofDpi;
         File tempDir = Files.createTempDirectory("pdfutil-proof-ocr").toFile();
         try {
             List<File> images = new ArrayList<>();
@@ -185,10 +280,10 @@ public class OcrProofreadingService {
                     throw new IllegalArgumentException("页码超出范围: " + (pageIndex + 1) + "/" + pageCount);
                 }
                 PDFRenderer renderer = new PDFRenderer(document);
-                int from = pageIndex >= 0 ? pageIndex : 0;
-                int to = pageIndex >= 0 ? pageIndex : pageCount - 1;
+                int from = singlePage ? pageIndex : 0;
+                int to = singlePage ? pageIndex : pageCount - 1;
                 for (int i = from; i <= to; i++) {
-                    BufferedImage image = renderer.renderImageWithDPI(i, proofDpi, ImageType.RGB);
+                    BufferedImage image = renderer.renderImageWithDPI(i, renderDpi, ImageType.RGB);
                     File png = new File(tempDir, "page-" + i + ".png");
                     ImageIO.write(image, "png", png);
                     images.add(png);
@@ -198,11 +293,13 @@ public class OcrProofreadingService {
             }
             JsonNode ocr = runRapidOcr(images);
             ObjectNode data;
-            File sidecar = sidecarFile(pdf);
-            if (pageIndex >= 0 && sidecar.exists()) {
-                data = (ObjectNode) MAPPER.readTree(sidecar);
+            if (singlePage) {
+                data = existing;
+                // 坐标按 renderDpi 生成，sourceDpi 与之对齐（存量值缺失时补配置值）
+                data.put("sourceDpi", renderDpi);
                 ObjectNode page = buildPage(pageIndex, sizes.get(0), ocr.path("pages").path(0));
-                ArrayNode pages = (ArrayNode) data.path("pages");
+                JsonNode pagesNode = data.path("pages");
+                ArrayNode pages = pagesNode.isArray() ? (ArrayNode) pagesNode : data.putArray("pages");
                 boolean replaced = false;
                 for (int i = 0; i < pages.size(); i++) {
                     if (pages.get(i).path("pageIndex").asInt(-1) == pageIndex) {
@@ -216,7 +313,7 @@ public class OcrProofreadingService {
             } else {
                 data = MAPPER.createObjectNode();
                 data.put("version", 1);
-                data.put("sourceDpi", proofDpi);
+                data.put("sourceDpi", renderDpi);
                 data.put("confidenceSource", "rapidocr 识别模型逐行 score；缺失为 null");
                 ArrayNode pages = data.putArray("pages");
                 for (int i = 0; i < images.size(); i++) {
@@ -225,6 +322,7 @@ public class OcrProofreadingService {
             }
             data.put("updatedAt", LocalDateTime.now().toString());
             writeAtomically(sidecar, MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(data));
+            syncSidecarToStorage(resolved.bucket, resolved.objectName, sidecar);
             return data;
         } finally {
             deleteQuietly(tempDir);
@@ -365,11 +463,19 @@ public class OcrProofreadingService {
      * HocrTextLayerAdder 生成双层 PDF（坐标公式与初次转换完全一致）。
      * 注意图片层为重渲染结果，原始内嵌图若为高压缩 JPEG，画质以渲染 DPI 为准。
      *
-     * @param mode new=生成 {@code <name>-proofread.pdf}；overwrite=备份原文件后覆盖
-     * @return 输出文件
+     * 存储同步：本地文件只是文档存储的镜像，MinIO 部署下预览/下载读对象存储。
+     * overwrite 把重建结果（及备份）上传回原文档的桶/对象名；new 按现有上传
+     * 模式（raw + preview 双对象）存入文档存储并新建文档记录，产物可通过
+     * 文档列表预览/下载/继续校对。本地存储模式下上传即写本地镜像，行为不变，
+     * 且本地输出文件照常生成。同步失败时抛错，不报假成功。
+     *
+     * @param mode new=生成 {@code <name>-proofread.pdf} 并新建文档记录；
+     *             overwrite=备份原文件后覆盖原文档对象
+     * @return 重建结果（本地文件、产物文档 id、展示文件名）
      */
-    public synchronized File rebuildPdf(String docId, String mode) throws Exception {
-        File pdf = resolvePdfFile(docId);
+    public synchronized RebuildResult rebuildPdf(String docId, String mode) throws Exception {
+        ResolvedPdf resolved = resolvePdf(docId);
+        File pdf = resolved.file;
         ObjectNode data = loadProofData(docId);
         if (data == null) {
             throw new IllegalStateException("尚无 OCR 校对数据，请先重新 OCR");
@@ -405,15 +511,30 @@ public class OcrProofreadingService {
                 File backup = new File(pdf.getParentFile(),
                         baseName + ".bak-" + LocalDateTime.now().format(TS) + ".pdf");
                 Files.copy(pdf.toPath(), backup.toPath());
+                // 备份先同步到文档存储（同目录对象名），同步失败则中止覆盖
+                String backupObject = siblingObjectName(resolved.objectName, backup.getName());
+                if (!minioStorageService.uploadFileStrict(
+                        resolved.bucket, backupObject, backup, "application/pdf")) {
+                    throw new IOException("备份同步到文档存储失败，已中止覆盖，本地备份保留: "
+                            + backup.getName());
+                }
                 try {
                     moveReplacing(tempOut, pdf);
                 } catch (IOException e) {
                     throw new IOException("覆盖原文件失败（可能正被阅读器占用），备份已保留: "
                             + backup.getName() + "；原因: " + e.getMessage(), e);
                 }
-                // sidecar 随新文件保留（坐标未变），备份文件不带 sidecar
+                // 重建结果上传回原对象，否则 MinIO 预览/下载仍是旧 PDF
+                if (!minioStorageService.uploadFileStrict(
+                        resolved.bucket, resolved.objectName, pdf, "application/pdf")) {
+                    throw new IOException("重建文件已写入本地，但同步到文档存储失败，"
+                            + "预览/下载可能仍为旧文件，请重试重建；备份: " + backup.getName());
+                }
+                // sidecar 随新文件保留（坐标未变）并同步，备份文件不带 sidecar
+                syncSidecarToStorage(resolved.bucket, resolved.objectName, sidecarFile(pdf));
+                docInfoDao.update(resolved.doc);
                 log.info("OCR 校对重建覆盖 docId={} backup={}", docId, backup.getName());
-                return pdf;
+                return new RebuildResult(pdf, docId, pdf.getName());
             }
             File out = uniqueFile(pdf.getParentFile(), baseName + "-proofread.pdf");
             moveReplacing(tempOut, out);
@@ -423,11 +544,65 @@ public class OcrProofreadingService {
                 Files.copy(sidecar.toPath(), sidecarFile(out).toPath(),
                         StandardCopyOption.REPLACE_EXISTING);
             }
-            log.info("OCR 校对重建新文件 docId={} out={}", docId, out.getName());
-            return out;
+            // 按现有上传模式存入文档存储并建文档记录，应用内可预览/下载/校对
+            DocInfo source = resolved.doc;
+            String newDocId = UUID.randomUUID().toString().replace("-", "");
+            String displayName = proofreadDisplayName(source, baseName);
+            String dateDir = new SimpleDateFormat("yyyy/MM/dd").format(new Date());
+            String rawObject = "raw/" + dateDir + "/" + newDocId + "_" + displayName;
+            String previewObject = "preview/" + newDocId + ".pdf";
+            String bucketRaw = minioStorageService.getMinioProperties().getBucketRaw();
+            String bucketPreview = minioStorageService.getMinioProperties().getBucketPreview();
+            if (!minioStorageService.uploadFileStrict(bucketRaw, rawObject, out, "application/pdf")
+                    || !minioStorageService.uploadFileStrict(
+                            bucketPreview, previewObject, out, "application/pdf")) {
+                throw new IOException("重建文件已生成本地文件 " + out.getName()
+                        + "，但同步到文档存储失败，未创建文档记录，请重试");
+            }
+            // sidecar 放到新文档预览镜像旁并同步，校对台打开新文档即可继续校对
+            File previewMirror = minioStorageService.getLocalFile(bucketPreview, previewObject);
+            if (sidecar.exists()) {
+                Files.copy(sidecar.toPath(), sidecarFile(previewMirror).toPath(),
+                        StandardCopyOption.REPLACE_EXISTING);
+                syncSidecarToStorage(bucketPreview, previewObject, sidecarFile(previewMirror));
+            }
+            DocInfo created = new DocInfo();
+            created.setId(newDocId);
+            created.setFileName(displayName);
+            created.setFileExt("pdf");
+            created.setFileSize(out.length());
+            created.setPageCount(imagePaths.size());
+            created.setRawStoragePath(rawObject);
+            created.setPreviewPdfPath(previewObject);
+            created.setConvertType("PDF-DOUBLE");
+            created.setStatus("SUCCESS");
+            created.setOcrStatus("DONE");
+            created.setDeptId(source.getDeptId());
+            created.setFolderId(source.getFolderId());
+            created.setCategory(source.getCategory());
+            created.setSecurityLevel(source.getSecurityLevel());
+            created.setTags(source.getTags());
+            created.setCreateBy(source.getCreateBy());
+            docInfoDao.insert(created);
+            log.info("OCR 校对重建新文件 docId={} newDocId={} out={}", docId, newDocId, out.getName());
+            return new RebuildResult(out, newDocId, displayName);
         } finally {
             deleteQuietly(tempDir);
         }
+    }
+
+    /** 同目录对象名：保留原对象名的目录前缀，换文件名。 */
+    static String siblingObjectName(String objectName, String fileName) {
+        int slash = objectName.lastIndexOf('/');
+        return slash >= 0 ? objectName.substring(0, slash + 1) + fileName : fileName;
+    }
+
+    /** 新文档展示名：原文件名去扩展名 + -proofread.pdf（清洗为安全纯文件名）。 */
+    static String proofreadDisplayName(DocInfo source, String fallbackBase) {
+        String name = source.getFileName();
+        String base = name != null && !name.trim().isEmpty()
+                ? name.replaceFirst("(?i)\\.[^.]+$", "") : fallbackBase;
+        return DocManagementService.sanitizeFileName(base + "-proofread.pdf", "pdf");
     }
 
     /** 校对数据 -> HocrTextLayerAdder 期望的 OCR JSON（pages[].{text,text_region}）。 */

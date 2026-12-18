@@ -141,12 +141,25 @@ function selectLine(id) {
   lineRefs[id]?.scrollIntoView({ block: 'center', behavior: 'smooth' })
 }
 
+// 后端 AjaxResult 业务失败也返回 HTTP 200（code=500），裸 axios 不进 catch，
+// 必须查 code 再更新状态/报成功，否则会把缺失的 data 赋给 proof 并丢弃编辑
+function unwrap(resp) {
+  const body = resp.data
+  if (!body || (body.code !== 0 && body.code !== 200)) {
+    throw new Error(body?.msg || '请求失败')
+  }
+  return body.data
+}
+function errMsg(e) {
+  return e.response?.data?.msg || e.message
+}
+
 async function loadDocs() {
   try {
     const resp = await axios.get('/api/server/doc/list', { params: { pageNum: 1, pageSize: 100 } })
-    docs.value = resp.data?.data?.rows || []
+    docs.value = unwrap(resp)?.rows || []
   } catch (e) {
-    message.value = '文档列表加载失败：' + (e.response?.data?.msg || e.message)
+    message.value = '文档列表加载失败：' + errMsg(e)
   }
 }
 
@@ -158,11 +171,12 @@ async function loadProof() {
   message.value = ''
   try {
     const resp = await axios.get(`/api/server/doc/proofreading/${encodeURIComponent(docId.value)}`)
-    if (resp.data?.data?.hasData) {
-      proof.value = resp.data.data.proof
+    const data = unwrap(resp)
+    if (data?.hasData) {
+      proof.value = data.proof
     }
   } catch (e) {
-    message.value = '校对数据加载失败：' + (e.response?.data?.msg || e.message)
+    message.value = '校对数据加载失败：' + errMsg(e)
   } finally {
     busy.value = false
   }
@@ -176,6 +190,9 @@ async function loadPageImage() {
     const resp = await axios.get(
       `/api/server/doc/proofreading/${encodeURIComponent(docId.value)}/page-image/${pageIndex.value}`,
       { params: { dpi: proof.value.sourceDpi || 0 }, responseType: 'blob' })
+    if (resp.data?.type && !resp.data.type.startsWith('image/')) {
+      throw new Error('页面图渲染失败')
+    }
     pageImageUrl.value = URL.createObjectURL(resp.data)
   } catch {
     message.value = '页面图渲染失败，文本行仍可校对。'
@@ -191,30 +208,39 @@ async function reOcr(page) {
     const resp = await axios.post(
       `/api/server/doc/proofreading/${encodeURIComponent(docId.value)}/re-ocr`,
       null, { params: { pageIndex: page }, timeout: 1800000 })
-    proof.value = resp.data.data
+    // 失败时 unwrap 抛错，proof 保持原编辑不被清空
+    proof.value = unwrap(resp)
     message.value = 'OCR 完成。注意：重新 OCR 会覆盖已有修正。'
   } catch (e) {
-    ElMessage.error('重新 OCR 失败：' + (e.response?.data?.msg || e.message))
+    ElMessage.error('重新 OCR 失败：' + errMsg(e))
     message.value = ''
   } finally {
     busy.value = false
   }
 }
 
+// 保存核心：成功才用服务端数据刷新 proof，失败抛错且保留本地编辑
+async function doSave() {
+  const resp = await axios.put(`/api/server/doc/proofreading/${encodeURIComponent(docId.value)}`, {
+    baseUpdatedAt: proof.value.updatedAt,
+    pages: proof.value.pages.map(p => ({
+      pageIndex: p.pageIndex,
+      lines: p.lines.map(l => ({ id: l.id, text: l.text, checked: l.checked }))
+    }))
+  })
+  proof.value = unwrap(resp)
+}
+
+// 明确返回成功/失败，调用方（rebuild）据此决定是否继续
 async function save() {
   busy.value = true
   try {
-    const resp = await axios.put(`/api/server/doc/proofreading/${encodeURIComponent(docId.value)}`, {
-      baseUpdatedAt: proof.value.updatedAt,
-      pages: proof.value.pages.map(p => ({
-        pageIndex: p.pageIndex,
-        lines: p.lines.map(l => ({ id: l.id, text: l.text, checked: l.checked }))
-      }))
-    })
-    proof.value = resp.data.data
+    await doSave()
     ElMessage.success('修正已保存')
+    return true
   } catch (e) {
-    ElMessage.error('保存失败：' + (e.response?.data?.msg || e.message))
+    ElMessage.error('保存失败：' + errMsg(e))
+    return false
   } finally {
     busy.value = false
   }
@@ -227,16 +253,27 @@ async function rebuild(mode) {
     } catch { return }
   }
   busy.value = true
-  message.value = '重建双层 PDF 中…'
+  message.value = '保存修正中…'
   try {
-    await save()
+    // 保存失败必须中止，不能用旧 sidecar 重建并报成功
+    try {
+      await doSave()
+    } catch (e) {
+      ElMessage.error('保存失败，已中止重建：' + errMsg(e))
+      message.value = ''
+      return
+    }
+    message.value = '重建双层 PDF 中…'
     const resp = await axios.post(
       `/api/server/doc/proofreading/${encodeURIComponent(docId.value)}/rebuild`,
       { mode }, { timeout: 1800000 })
-    ElMessage.success('重建完成：' + resp.data.data.fileName)
+    const data = unwrap(resp)
+    ElMessage.success('重建完成：' + data.fileName +
+      (mode === 'new' ? '，已存入文档库，可在文档列表预览/下载' : ''))
     message.value = ''
+    if (mode === 'new') loadDocs()
   } catch (e) {
-    ElMessage.error('重建失败：' + (e.response?.data?.msg || e.message))
+    ElMessage.error('重建失败：' + errMsg(e))
     message.value = ''
   } finally {
     busy.value = false
