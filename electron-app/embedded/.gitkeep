@@ -1,0 +1,4 @@
+# 本地打包时把离线依赖安装包放进此目录（不提交到仓库）：
+# 01_jdk-11.0.30.7-hotspot.zip / 02_python-3.10.9-amd64.exe / 03_gs10060w64.exe
+# 04_Release-25.12.0-0.zip / 05_LibreOffice_26.2.1_Win_x86-64.msi / 06_VC_redist.x64.exe
+# 目录为空时安装器仍可构建，运行时跳过缺失依赖并记录日志。
