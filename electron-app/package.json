@@ -50,24 +50,6 @@
       {
         "from": "../scripts",
         "to": "scripts"
-      },
-      {
-        "from": "embedded",
-        "to": "embedded",
-        "filter": [
-          "**/*",
-          "!.gitkeep"
-        ]
-      },
-      {
-        "from": "deploy-package",
-        "to": "deploy-package",
-        "filter": [
-          "**/*.whl",
-          "**/*.bat",
-          "**/*.py",
-          "**/*.txt"
-        ]
       }
     ],
     "win": {
@@ -82,6 +64,26 @@
           "target": "dir",
           "arch": [
             "x64"
+          ]
+        }
+      ],
+      "extraResources": [
+        {
+          "from": "embedded",
+          "to": "embedded",
+          "filter": [
+            "**/*",
+            "!.gitkeep"
+          ]
+        },
+        {
+          "from": "deploy-package",
+          "to": "deploy-package",
+          "filter": [
+            "**/*.whl",
+            "**/*.bat",
+            "**/*.py",
+            "**/*.txt"
           ]
         }
       ],
