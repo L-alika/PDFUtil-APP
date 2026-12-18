@@ -11,6 +11,7 @@ import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import java.net.InetAddress;
 import java.net.URI;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 
@@ -98,7 +99,17 @@ public class LocalAccessInterceptor implements HandlerInterceptor {
         }
         for (Cookie cookie : cookies) {
             if (name.equals(cookie.getName())) {
-                return cookie.getValue();
+                // 前端写入 cookie 时用 encodeURIComponent 编码，
+                // token 含 +、/、= 等字符时须先解码再与配置值比较
+                String value = cookie.getValue();
+                if (value == null) {
+                    return null;
+                }
+                try {
+                    return URLDecoder.decode(value, StandardCharsets.UTF_8.name());
+                } catch (Exception e) {
+                    return value;
+                }
             }
         }
         return null;
