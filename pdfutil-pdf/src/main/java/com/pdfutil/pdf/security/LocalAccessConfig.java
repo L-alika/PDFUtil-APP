@@ -28,7 +28,8 @@ public class LocalAccessConfig implements WebMvcConfigurer {
                         "/api/server/doc/**",
                         "/api/pdf/tasks/**",
                         "/api/license/generate",
-                        "/api/license/unbind"
+                        "/api/license/unbind",
+                        "/api/pdf/qc/**"
                 );
     }
 }
