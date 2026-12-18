@@ -57,6 +57,12 @@
             <artifactId>postgresql</artifactId>
         </dependency>
 
+        <!-- Spring MVC (WebMvcConfigurer / HandlerInterceptor) -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+
         <!-- Spring Boot JDBC (HikariCP + JdbcTemplate) -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
