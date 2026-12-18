@@ -308,10 +308,18 @@ public class PdfConvertService {
      */
     public void convertToDirectory(String sourcePath, String targetDir, String originalFileName,
                                    String outputMode) throws Exception {
-        String mode = StringUtils.isEmpty(outputMode) ? "double" : outputMode.trim().toLowerCase();
+        // outputMode 为 null 是旧三参入口的默认语义：OFD 输入默认双层 OFD，其余双层 PDF；
+        // 显式选择 PDF 模式时不静默改成 OFD（暂不支持 OFD 转 PDF，明确报错）
+        boolean explicitMode = StringUtils.isNotEmpty(outputMode);
+        String mode = explicitMode ? outputMode.trim().toLowerCase() : "double";
         if (!java.util.Arrays.asList("double", "single", "double_ofd", "single_ofd").contains(mode)) {
             throw new IllegalArgumentException("不支持的输出模式: " + outputMode
                     + "（上传入口支持 double/single/double_ofd/single_ofd，合并请使用目录转换）");
+        }
+        if (explicitMode && !mode.endsWith("_ofd")
+                && "ofd".equals(getFileExtension(sourcePath).toLowerCase())) {
+            throw new IllegalArgumentException(
+                    "OFD 输入暂不支持输出 PDF，请选择双层 OFD 或单层 OFD 模式");
         }
         log.info("开始转换文件到指定目录: {} -> {}, 原始文件名: {}, 输出模式: {}",
                 sourcePath, targetDir, originalFileName, mode);

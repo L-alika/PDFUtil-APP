@@ -252,6 +252,9 @@ public class PdfConvertController extends BaseController {
             if (!Arrays.asList("pdf", "jpg", "jpeg", "tif", "tiff", "png", "bmp", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "ofd").contains(extension)) {
                 return AjaxResult.error("不支持的文件格式，仅支持PDF、JPG、JPEG、TIF、PNG、BMP、Office文档、OFD格式");
             }
+            if ("ofd".equals(extension) && !mode.endsWith("_ofd")) {
+                return AjaxResult.error("OFD 输入暂不支持输出 PDF，请选择双层 OFD 或单层 OFD 模式");
+            }
 
             // 【安全修复】验证文件名安全性，防止路径遍历注入
             if (!FileNameValidator.isSafeFileName(fileName)) {
@@ -312,7 +315,7 @@ public class PdfConvertController extends BaseController {
 
             record.setTargetFileName(targetFileName);
             record.setTargetFilePath(targetFilePath);
-            record.setConvertType(getConvertType(extension, targetExt));
+            record.setConvertType(getConvertType(extension, targetExt, mode));
             record.setStatus("0"); // 待处理
             // 优先使用前端传递的操作人，其次使用登录用户，最后使用 anonymous
             String createBy = StringUtils.isNotEmpty(operator) ? operator :
@@ -460,6 +463,12 @@ public class PdfConvertController extends BaseController {
                         continue;
                     }
 
+                    if ("ofd".equals(extension) && !mode.endsWith("_ofd")) {
+                        log.warn("批量上传中 OFD 文件与 PDF 输出模式不匹配，跳过: {}", fileName);
+                        failCount++;
+                        continue;
+                    }
+
                     // 【安全修复】验证文件名安全性，防止路径遍历注入
                     if (!FileNameValidator.isSafeFileName(fileName)) {
                         log.warn("批量上传中检测到不安全的文件名: {}", fileName);
@@ -503,7 +512,7 @@ public class PdfConvertController extends BaseController {
                     record.setSourceFilePath(sourcePath);
                     record.setTargetFileName(targetFileName);
                     record.setTargetFilePath(targetFilePath);
-                    record.setConvertType(getConvertType(extension, targetExt));
+                    record.setConvertType(getConvertType(extension, targetExt, mode));
                     record.setStatus("0");
                     // 优先使用前端传递的操作人，其次使用登录用户，最后使用 anonymous
                     String createBy = StringUtils.isNotEmpty(operator) ? operator :
@@ -754,7 +763,8 @@ public class PdfConvertController extends BaseController {
                 pdfConvertService.convertToDirectory(
                         finalSourceFile.getPath(),
                         outputDir,
-                        finalRecord.getSourceFileName()  // 传递原始文件名，确保输出文件名正确
+                        finalRecord.getSourceFileName(),  // 传递原始文件名，确保输出文件名正确
+                        deriveOutputMode(finalRecord)  // 重试保持原输出模式（含 OFD/单层）
                 );
 
                 long endTime = System.currentTimeMillis();
@@ -1212,17 +1222,32 @@ public class PdfConvertController extends BaseController {
                 ? mode : null;
     }
 
-    private String getConvertType(String extension, String targetExt) {
+    private String getConvertType(String extension, String targetExt, String mode) {
         String type = getConvertType(extension);
         if (".ofd".equals(targetExt)) {
             if ("PDF-DOUBLE".equals(type) || "UNKNOWN".equals(type)) {
-                return "OFD-DOUBLE";
-            }
-            if (type.endsWith("-PDF")) {
-                return type.substring(0, type.length() - 4) + "-OFD";
+                type = "OFD-DOUBLE";
+            } else if (type.endsWith("-PDF")) {
+                type = type.substring(0, type.length() - 4) + "-OFD";
             }
         }
+        // 单层模式编码进转换类型，重试时据此恢复原模式（旧记录无后缀按双层处理）
+        if ("single".equals(mode) || "single_ofd".equals(mode)) {
+            type = type + "-SINGLE";
+        }
         return type;
+    }
+
+    /** 从转换记录恢复输出模式（重试用）：目标扩展名定格式，-SINGLE 后缀定单/双层 */
+    private String deriveOutputMode(PdfConvertRecord record) {
+        boolean ofd = record.getTargetFilePath() != null
+                && record.getTargetFilePath().toLowerCase().endsWith(".ofd");
+        boolean single = record.getConvertType() != null
+                && record.getConvertType().endsWith("-SINGLE");
+        if (ofd) {
+            return single ? "single_ofd" : "double_ofd";
+        }
+        return single ? "single" : "double";
     }
 
     private String getConvertType(String extension) {
