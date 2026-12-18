@@ -89,13 +89,15 @@ SUPPORTED_VERSIONS = ("v6", "v5")
 
 
 def _model_dir_complete(path):
-    """模型目录完整：存在 inference.yml 且权重文件不是 Git LFS 指针。"""
+    """模型目录完整：inference.yml 与权重文件都存在，且权重不是 Git LFS 指针。"""
     if not os.path.isdir(path):
         return False
     if not os.path.exists(os.path.join(path, "inference.yml")):
         return False
     params = os.path.join(path, "inference.pdiparams")
-    if os.path.exists(params) and os.path.getsize(params) < 1024:
+    if not os.path.exists(params):
+        return False
+    if os.path.getsize(params) < 1024:
         try:
             with open(params, "rb") as f:
                 if b"git-lfs" in f.read(64):
@@ -103,6 +105,32 @@ def _model_dir_complete(path):
         except OSError:
             return False
     return True
+
+
+def _paddleocr_version():
+    """已安装 paddleocr 的版本元组，读不到返回 None。"""
+    try:
+        from importlib.metadata import version as _pkg_version
+        raw = _pkg_version("paddleocr")
+    except Exception:
+        return None
+    parts = []
+    for chunk in str(raw).split("."):
+        digits = "".join(c for c in chunk if c.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts) if parts else None
+
+
+def _version_supported(version):
+    """v6 需 paddleocr>=3.7；离线包 3.3.0 等旧版选 v6 只会初始化失败。"""
+    if version != "v6":
+        return True
+    installed = _paddleocr_version()
+    if installed is None:
+        return True  # 读不到版本时不预先排除，初始化失败会明确报错
+    return installed >= (3, 7)
 
 
 def _select_model_version(model_base):
@@ -116,13 +144,18 @@ def _select_model_version(model_base):
         requested = 'v6'
     order = [requested] + [v for v in SUPPORTED_VERSIONS if v != requested]
     for version in order:
+        if not _version_supported(version):
+            print(f"[WARNING] 已安装 paddleocr {_paddleocr_version()} "
+                  f"不支持 PP-OCR{version}（需 >=3.7），跳过该版本",
+                  file=sys.stderr, flush=True)
+            continue
         det_name, rec_name = MODEL_CANDIDATES[version]
         det_dir = os.path.join(model_base, det_name)
         rec_dir = os.path.join(model_base, rec_name)
         if _model_dir_complete(det_dir) and _model_dir_complete(rec_dir):
             if version != requested:
-                print(f"[WARNING] PP-OCR{requested} 模型目录不完整"
-                      f"（det={det_dir}, rec={rec_dir}），已回退 PP-OCR{version}",
+                print(f"[WARNING] PP-OCR{requested} 不可用（目录不完整或"
+                      f"paddleocr 版本不支持），已回退 PP-OCR{version}",
                       file=sys.stderr, flush=True)
             return version, det_name, rec_name
     # 都不完整：返回请求版本的路径，由初始化时明确报错，不假装可用

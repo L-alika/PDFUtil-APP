@@ -13,7 +13,7 @@ v6 为百度飞桨 PP-OCRv6 medium（检测+识别），模型文件缺失时依
 
 环境变量:
     RAPIDOCR_MODEL_DIR: 自定义模型目录
-    RAPIDOCR_MODEL_VERSION: 强制使用 v6（默认）/ v5 / v4，非法值忽略并自动检测
+    RAPIDOCR_MODEL_VERSION: 首选 v6（默认）/ v5 / v4，文件缺失时自动回退，非法值忽略并自动检测
     RAPIDOCR_THREAD_NUM: 推理线程数（默认4）
 
 输出格式（与paddleocr_wrapper.py兼容）:
@@ -81,51 +81,61 @@ _ocr_engine = None
 _model_version = None
 
 
+def _is_lfs_pointer(path):
+    """Git LFS 指针文件不是真模型，视为文件缺失。"""
+    try:
+        if path.stat().st_size >= 1024:
+            return False
+        return b"git-lfs" in path.read_bytes()[:64]
+    except OSError:
+        return False
+
+
+def _version_model_files(version):
+    """某版本的检测+识别模型文件（回退判断只看这两件核心文件）。"""
+    names = {
+        "v6": ("ch_PP-OCRv6_medium_det_infer.onnx",
+               "ch_PP-OCRv6_medium_rec_infer.onnx"),
+        "v5": ("ch_PP-OCRv5_mobile_det_infer.onnx",
+               "ch_PP-OCRv5_mobile_rec_infer.onnx"),
+        "v4": ("ch_PP-OCRv4_det_infer.onnx",
+               "ch_PP-OCRv4_rec_infer.onnx"),
+    }[version]
+    return [MODEL_DIR / name for name in names]
+
+
+def _version_available(version):
+    return all(f.exists() and not _is_lfs_pointer(f)
+               for f in _version_model_files(version))
+
+
 def detect_model_version():
     """
     自动检测模型版本
     优先检测V6，其次V5，最后使用V4
+    配置指定的版本（包括应用默认传入的 v6）文件缺失时，
+    告警并回退到实际存在的版本，而不是直接失败。
     """
     global _model_version
-    
-    if FORCE_VERSION:
-        return FORCE_VERSION
-    
+
     if _model_version:
         return _model_version
-    
-    # 检测V6模型
-    v6_files = [
-        MODEL_DIR / "ch_PP-OCRv6_medium_det_infer.onnx",
-        MODEL_DIR / "ch_PP-OCRv6_medium_rec_infer.onnx",
-    ]
-    
-    if all(f.exists() for f in v6_files):
-        _model_version = "v6"
-        return "v6"
-    
-    # 检测V5模型
-    v5_files = [
-        MODEL_DIR / "ch_PP-OCRv5_mobile_det_infer.onnx",
-        MODEL_DIR / "ch_PP-OCRv5_mobile_rec_infer.onnx",
-    ]
-    
-    if all(f.exists() for f in v5_files):
-        _model_version = "v5"
-        return "v5"
-    
-    # 检测V4模型
-    v4_files = [
-        MODEL_DIR / "ch_PP-OCRv4_det_infer.onnx",
-        MODEL_DIR / "ch_PP-OCRv4_rec_infer.onnx",
-    ]
-    
-    if all(f.exists() for f in v4_files):
-        _model_version = "v4"
-        return "v4"
-    
-    # 默认使用V4路径
-    return "v4"
+
+    if FORCE_VERSION:
+        if _version_available(FORCE_VERSION):
+            _model_version = FORCE_VERSION
+            return FORCE_VERSION
+        print(f"[WARNING] 配置的模型版本 {FORCE_VERSION} 文件缺失或为 "
+              f"LFS 指针，自动回退到实际存在的模型版本",
+              file=sys.stderr)
+
+    for version in SUPPORTED_VERSIONS:
+        if _version_available(version):
+            _model_version = version
+            return version
+
+    # 都不存在：返回配置版本（或默认 v4 路径），由 check_models 明确报错
+    return FORCE_VERSION or "v4"
 
 
 def get_model_paths(version=None):
