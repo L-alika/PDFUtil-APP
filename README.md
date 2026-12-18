@@ -175,9 +175,11 @@
 
 ### 5.3 Windows 安装与卸载
 
+- **下载**：到本仓库的 [Releases](https://github.com/L-alika/PDFUtil-APP/releases) 页下载 `PDFUtil-Setup-<version>.exe`，并用同页的 `SHA256SUMS.txt` 校验下载完整性（PowerShell：`Get-FileHash .\PDFUtil-Setup-<version>.exe -Algorithm SHA256`，与文件中的哈希比对）。注意 Release 包不含 `embedded` 离线依赖安装包，安装时缺失的系统依赖会被跳过（见下），已装对应软件的机器不受影响。
 - **安装**：双击 `PDFUtil-Setup-<version>.exe`（NSIS 安装向导），可选择安装目录，自动创建桌面/开始菜单快捷方式并登记到「已安装的应用」。安装过程会逐项检测并离线静默安装缺失的运行依赖（VC++ 运行库、Java 11、Python 3.10、Ghostscript、Poppler、LibreOffice、RapidOCR 等 Python 包），已装的跳过；不修改系统 PATH。依赖缺失或失败不会中断安装，详情见安装目录下的 `install-deps.log`。
 - **卸载**：从「Windows 设置 → 应用 → 已安装的应用 → 格式转换工具」卸载，或运行安装目录下的 `Uninstall.exe`。卸载会停止应用及其 Java 后端、删除快捷方式，并询问是否保留用户数据（静默卸载默认保留）。Java、Python、Ghostscript、LibreOffice、VC++ 运行库为系统共享软件，不随卸载移除。
-- **构建安装包**（维护者）：先把离线依赖安装包放入 `electron-app/embedded/`（文件名见该目录 `.gitkeep` 说明；缺失时仍可构建，运行时跳过对应依赖），然后：
+- **发布新版**（维护者）：同步 `electron-app/package.json` 的 `version` 后推送同名 tag（如 `v1.0.0`），或在 GitHub Actions 手动运行 Release 工作流；CI 会在 Windows 上构建安装包并发布到 Releases。tag 与 `package.json` 版本不一致时工作流会失败。
+- **本地构建安装包**（维护者）：先把离线依赖安装包放入 `electron-app/embedded/`（文件名见该目录 `.gitkeep` 说明；缺失时仍可构建，运行时跳过对应依赖），然后：
 
   ```bat
   cd electron-app
