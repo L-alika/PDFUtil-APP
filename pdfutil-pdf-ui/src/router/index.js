@@ -34,6 +34,12 @@ const routes = [
         meta: { title: '批量任务中心' }
       },
       {
+        path: 'proofreading',
+        name: 'Proofreading',
+        component: () => import('@/views/pdf/Proofreading.vue'),
+        meta: { title: 'OCR 校对台' }
+      },
+      {
         path: 'search',
         name: 'Search',
         component: () => import('@/views/pdf/Search.vue'),

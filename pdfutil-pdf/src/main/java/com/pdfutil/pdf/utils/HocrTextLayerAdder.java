@@ -134,6 +134,80 @@ public class HocrTextLayerAdder {
             log.info("正在保存PDF文件到: {}", outputPath);
             document.save(outputPath);
             log.info("多页双层PDF生成成功: {}", outputPath);
+            // OCR 校对台：结构化结果随文档保存为 sidecar，失败不影响转换结果
+            writeOcrSidecar(outputPath, pages, imageWidths, imageHeights, sourceDpi);
+        }
+    }
+
+    /**
+     * 写 OCR 校对 sidecar：{@code <output>.ocr.json}，含每页每行文本/坐标框/置信度。
+     * bbox 为 OCR 图片像素坐标（左上原点）；置信度为引擎逐行 score，
+     * 引擎未给出数值时存 null 不造假。写入失败只告警，不中断转换。
+     */
+    private static void writeOcrSidecar(String outputPath,
+                                        com.fasterxml.jackson.databind.JsonNode pages,
+                                        int[] imageWidths, int[] imageHeights, float sourceDpi) {
+        try {
+            com.fasterxml.jackson.databind.ObjectMapper mapper =
+                    new com.fasterxml.jackson.databind.ObjectMapper();
+            com.fasterxml.jackson.databind.node.ObjectNode root = mapper.createObjectNode();
+            root.put("version", 1);
+            root.put("sourceDpi", sourceDpi);
+            root.put("confidenceSource", "rapidocr 识别模型逐行 score；缺失为 null");
+            root.put("updatedAt", java.time.LocalDateTime.now().toString());
+            com.fasterxml.jackson.databind.node.ArrayNode pagesNode = root.putArray("pages");
+            int pageCount = Math.min(imageWidths.length, imageHeights.length);
+            for (int i = 0; i < pageCount; i++) {
+                com.fasterxml.jackson.databind.node.ObjectNode page = pagesNode.addObject();
+                page.put("pageIndex", i);
+                page.put("imageWidth", imageWidths[i]);
+                page.put("imageHeight", imageHeights[i]);
+                com.fasterxml.jackson.databind.node.ArrayNode lines = page.putArray("lines");
+                com.fasterxml.jackson.databind.JsonNode pageData =
+                        (pages != null && pages.isArray() && i < pages.size()) ? pages.get(i) : null;
+                if (pageData != null && pageData.isArray()) {
+                    int idx = 0;
+                    for (com.fasterxml.jackson.databind.JsonNode item : pageData) {
+                        com.fasterxml.jackson.databind.JsonNode region = item.get("text_region");
+                        if (region == null || !region.isArray() || region.size() < 4) {
+                            continue;
+                        }
+                        int[] bbox = parseBoundingBox(region);
+                        com.fasterxml.jackson.databind.node.ObjectNode line = lines.addObject();
+                        line.put("id", "p" + i + "-l" + (idx++));
+                        String text = item.path("text").asText("");
+                        line.put("text", text);
+                        line.put("originalText", text);
+                        com.fasterxml.jackson.databind.JsonNode conf = item.get("confidence");
+                        if (conf != null && conf.isNumber()) {
+                            line.put("confidence", conf.asDouble());
+                        } else {
+                            line.putNull("confidence");
+                        }
+                        com.fasterxml.jackson.databind.node.ArrayNode box = line.putArray("bbox");
+                        for (int v : bbox) {
+                            box.add(v);
+                        }
+                        line.put("checked", false);
+                    }
+                }
+            }
+            File sidecar = new File(outputPath + ".ocr.json");
+            File temp = new File(sidecar.getParentFile(),
+                    sidecar.getName() + ".tmp-" + System.nanoTime());
+            Files.write(temp.toPath(), mapper.writerWithDefaultPrettyPrinter()
+                    .writeValueAsBytes(root));
+            try {
+                Files.move(temp.toPath(), sidecar.toPath(),
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                Files.move(temp.toPath(), sidecar.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+            log.info("OCR 校对 sidecar 已写入: {}", sidecar.getName());
+        } catch (Exception e) {
+            log.warn("写 OCR 校对 sidecar 失败（不影响双层 PDF）: {}", e.getMessage());
         }
     }
 
