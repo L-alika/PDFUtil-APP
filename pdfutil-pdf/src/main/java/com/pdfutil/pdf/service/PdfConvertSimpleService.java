@@ -397,6 +397,8 @@ public class PdfConvertSimpleService {
                                    String outputMode, String filenamePrefix, String filenameSuffix,
                                    int folderCreateRule, int pdfNameSource, String outputFileName,
                                    String splitType, Integer splitStartPage, Integer splitEndPage) throws Exception {
+        // 输出模式归一化与校验：非法模式明确报错，不再静默按双层 PDF 处理
+        outputMode = normalizeOutputMode(outputMode);
         // 确保基础输出目录存在
         File outputDirFile = new File(targetDir);
         if (!outputDirFile.exists()) {
@@ -421,19 +423,35 @@ public class PdfConvertSimpleService {
 
         try {
             if ("ofd".equals(extension) || "double_ofd".equals(outputMode) || "single_ofd".equals(outputMode) || "merge_ofd".equals(outputMode)) {
-                // OFD 格式处理
-                if ("single_ofd".equals(outputMode)) {
-                    log.info("使用 DualLayerOfdConverter 转换单层 OFD");
-                    com.pdfutil.common.core.utils.DualLayerOfdConverter.convertToSingleLayerOfd(sourcePath, outputPdfPath);
-                } else if ("merge_ofd".equals(outputMode)) {
-                    log.info("使用 DualLayerOfdConverter 转换单层 OFD（合并模式中间格式，后续合并时统一OCR）");
-                    // 合并模式下，单个文件转为单层OFD（无OCR），后续合并时统一进行OCR生成双层OFD
-                    // 这样可以避免每个文件单独OCR后再合并时重复OCR的问题
-                    com.pdfutil.common.core.utils.DualLayerOfdConverter.convertToSingleLayerOfd(sourcePath, outputPdfPath);
-                } else {
-                    // 默认双层OFD
-                    log.info("使用 DualLayerOfdConverter 转换双层 OFD");
-                    com.pdfutil.common.core.utils.DualLayerOfdConverter.convertToDualLayerOfd(sourcePath, outputPdfPath);
+                // OFD 格式处理。Office 输入先经 LibreOffice 转临时 PDF 再走 OFD 链路，
+                // 否则 DualLayerOfdConverter 会直接拒绝 Office 扩展名。
+                String ofdSourcePath = sourcePath;
+                String officeTempPdf = null;
+                try {
+                    if (WordToPdfConverter.isOfficeFormat(extension)) {
+                        log.info("Office 文档转 OFD：先经 LibreOffice 转临时 PDF");
+                        officeTempPdf = WordToPdfConverter.convertOfficeToTempPdf(sourcePath);
+                        ofdSourcePath = officeTempPdf;
+                    }
+                    if ("single_ofd".equals(outputMode) || "merge_ofd".equals(outputMode)) {
+                        // merge_ofd 单文件先转单层 OFD（无 OCR），合并时统一 OCR 生成双层
+                        log.info("使用 DualLayerOfdConverter 转换单层 OFD（mode={}）", outputMode);
+                        com.pdfutil.common.core.utils.DualLayerOfdConverter.convertToSingleLayerOfd(ofdSourcePath, outputPdfPath);
+                    } else {
+                        log.info("使用 DualLayerOfdConverter 转换双层 OFD");
+                        com.pdfutil.common.core.utils.DualLayerOfdConverter.convertToDualLayerOfd(ofdSourcePath, outputPdfPath);
+                    }
+                } finally {
+                    if (officeTempPdf != null) {
+                        File tempPdf = new File(officeTempPdf);
+                        File tempParent = tempPdf.getParentFile();
+                        if (tempPdf.exists() && !tempPdf.delete()) {
+                            log.warn("删除 Office 临时 PDF 失败: {}", officeTempPdf);
+                        }
+                        if (tempParent != null && tempParent.getName().startsWith("office_convert_")) {
+                            tempParent.delete();
+                        }
+                    }
                 }
             } else {
                 switch (outputMode) {
@@ -740,6 +758,24 @@ public class PdfConvertSimpleService {
         } catch (Exception e) {
             log.error("PPT/PPTX转双层PDF失败: {}", sourceFile.getPath(), e);
             return false;
+        }
+    }
+
+    /** 输出模式归一化：空值默认 double，非法值抛错（与任务中心/监控校验一致） */
+    static String normalizeOutputMode(String outputMode) {
+        String mode = StringUtils.isEmpty(outputMode) ? "double" : outputMode.trim().toLowerCase();
+        switch (mode) {
+            case "double":
+            case "single":
+            case "split":
+            case "merge":
+            case "double_ofd":
+            case "single_ofd":
+            case "merge_ofd":
+                return mode;
+            default:
+                throw new IllegalArgumentException("不支持的输出模式: " + outputMode
+                        + "（支持 double/single/split/merge/double_ofd/single_ofd/merge_ofd）");
         }
     }
 

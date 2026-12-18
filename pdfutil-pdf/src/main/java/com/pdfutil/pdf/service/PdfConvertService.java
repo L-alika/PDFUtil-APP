@@ -298,7 +298,23 @@ public class PdfConvertService {
      * @throws Exception 转换失败时抛出异常，包含详细错误信息
      */
     public void convertToDirectory(String sourcePath, String targetDir, String originalFileName) throws Exception {
-        log.info("开始转换文件到指定目录: {} -> {}, 原始文件名: {}", sourcePath, targetDir, originalFileName);
+        convertToDirectory(sourcePath, targetDir, originalFileName, null);
+    }
+
+    /**
+     * 带输出模式的转换（Home 页单/批量上传入口）。
+     * outputMode: double/single（PDF）、double_ofd/single_ofd（OFD）；空值默认 double，
+     * OFD 输入默认 double_ofd。合并模式不在上传入口提供，走目录转换。
+     */
+    public void convertToDirectory(String sourcePath, String targetDir, String originalFileName,
+                                   String outputMode) throws Exception {
+        String mode = StringUtils.isEmpty(outputMode) ? "double" : outputMode.trim().toLowerCase();
+        if (!java.util.Arrays.asList("double", "single", "double_ofd", "single_ofd").contains(mode)) {
+            throw new IllegalArgumentException("不支持的输出模式: " + outputMode
+                    + "（上传入口支持 double/single/double_ofd/single_ofd，合并请使用目录转换）");
+        }
+        log.info("开始转换文件到指定目录: {} -> {}, 原始文件名: {}, 输出模式: {}",
+                sourcePath, targetDir, originalFileName, mode);
 
         // 构建输出文件路径（保持原文件名，仅更改扩展名为.pdf）
         String baseFileName;
@@ -319,10 +335,8 @@ public class PdfConvertService {
         // 根据文件扩展名选择转换方法
         String extension = getFileExtension(sourcePath).toLowerCase();
 
-        String outputExt = ".pdf";
-        if ("ofd".equals(extension)) {
-            outputExt = ".ofd";
-        }
+        boolean ofdMode = mode.endsWith("_ofd") || "ofd".equals(extension);
+        String outputExt = ofdMode ? ".ofd" : ".pdf";
 
         // 输出文件件名与输入文件名一致（仅扩展名不同）
         String outputPdfPath = targetDir + File.separator + baseFileName + outputExt;
@@ -333,20 +347,50 @@ public class PdfConvertService {
             outputDirFile.mkdirs();
         }
 
-        if ("ofd".equals(extension)) {
-            log.info("使用 DualLayerOfdConverter 转换双层 OFD");
-            com.pdfutil.common.core.utils.DualLayerOfdConverter.convertToDualLayerOfd(sourcePath, outputPdfPath);
+        if (ofdMode) {
+            // Office 输入先经 LibreOffice 转临时 PDF 再走 OFD 链路
+            String ofdSourcePath = sourcePath;
+            String officeTempPdf = null;
+            try {
+                if (WordToPdfConverter.isOfficeFormat(extension)) {
+                    officeTempPdf = WordToPdfConverter.convertOfficeToTempPdf(sourcePath);
+                    ofdSourcePath = officeTempPdf;
+                }
+                if ("single_ofd".equals(mode)) {
+                    com.pdfutil.common.core.utils.DualLayerOfdConverter
+                            .convertToSingleLayerOfd(ofdSourcePath, outputPdfPath);
+                } else {
+                    com.pdfutil.common.core.utils.DualLayerOfdConverter
+                            .convertToDualLayerOfd(ofdSourcePath, outputPdfPath);
+                }
+            } finally {
+                if (officeTempPdf != null) {
+                    File tempPdf = new File(officeTempPdf);
+                    File tempParent = tempPdf.getParentFile();
+                    if (tempPdf.exists() && !tempPdf.delete()) {
+                        log.warn("删除 Office 临时 PDF 失败: {}", officeTempPdf);
+                    }
+                    if (tempParent != null && tempParent.getName().startsWith("office_convert_")) {
+                        tempParent.delete();
+                    }
+                }
+            }
         } else if ("pdf".equals(extension) || "jpg".equals(extension) || "jpeg".equals(extension) ||
-            "tif".equals(extension) || "tiff".equals(extension)) {
-            // PDF 和图片：使用 DualLayerPdfConverter
-            log.info("使用 DualLayerPdfConverter 转换 PDF/图片文件");
-            DualLayerPdfConverter.convertToDualLayerPdf(sourcePath, outputPdfPath);
-        } else if ("doc".equals(extension) || "docx".equals(extension) ||
-                   "xls".equals(extension) || "xlsx".equals(extension) ||
-                   "ppt".equals(extension) || "pptx".equals(extension)) {
-            // Office 文档：使用 WordToPdfConverter
-            log.info("使用 WordToPdfConverter 转换 Office 文档");
-            WordToPdfConverter.convertToDualLayerPdf(sourcePath, outputPdfPath);
+            "tif".equals(extension) || "tiff".equals(extension) ||
+            "png".equals(extension) || "bmp".equals(extension)) {
+            if ("single".equals(mode) && !"pdf".equals(extension)) {
+                DualLayerPdfConverter.convertImageToSingleLayerPdf(sourcePath, outputPdfPath);
+            } else if ("single".equals(mode)) {
+                DualLayerPdfConverter.convertToSingleLayerPdf(sourcePath, outputPdfPath);
+            } else {
+                DualLayerPdfConverter.convertToDualLayerPdf(sourcePath, outputPdfPath);
+            }
+        } else if (WordToPdfConverter.isOfficeFormat(extension)) {
+            if ("single".equals(mode)) {
+                WordToPdfConverter.convertToSingleLayerPdf(sourcePath, outputPdfPath);
+            } else {
+                WordToPdfConverter.convertToDualLayerPdf(sourcePath, outputPdfPath);
+            }
         } else {
             throw new IllegalArgumentException("不支持的文件格式: " + extension);
         }

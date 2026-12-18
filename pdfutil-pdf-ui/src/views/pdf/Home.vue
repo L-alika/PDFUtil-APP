@@ -55,6 +55,15 @@
                   clearable
                 />
               </el-form-item>
+              <el-form-item label="输出模式">
+                <el-select v-model="outputMode" style="width: 300px">
+                  <el-option label="双层 PDF（图片+文字层）" value="double" />
+                  <el-option label="单层 PDF（仅图片）" value="single" />
+                  <el-option label="双层 OFD（图片+文字层）" value="double_ofd" />
+                  <el-option label="单层 OFD（仅图片）" value="single_ofd" />
+                </el-select>
+                <div class="form-tip">合并 OFD/PDF 请使用桌面端目录转换</div>
+              </el-form-item>
               <el-form-item label="OCR语言">
                 <el-select v-model="ocrLanguage" style="width: 300px">
                   <el-option label="中英混合(自动检测)" value="chi_sim+chi_tra+eng" />
@@ -120,6 +129,15 @@
                     clearable
                   />
                 </el-form-item>
+                <el-form-item label="输出模式">
+                  <el-select v-model="batchOutputMode" style="width: 300px">
+                    <el-option label="双层 PDF（图片+文字层）" value="double" />
+                    <el-option label="单层 PDF（仅图片）" value="single" />
+                    <el-option label="双层 OFD（图片+文字层）" value="double_ofd" />
+                    <el-option label="单层 OFD（仅图片）" value="single_ofd" />
+                  </el-select>
+                  <div class="form-tip">合并 OFD/PDF 请使用桌面端目录转换</div>
+                </el-form-item>
                 <el-form-item label="OCR语言">
                   <el-select v-model="batchOcrLanguage" style="width: 300px">
                     <el-option label="中英混合(自动检测)" value="chi_sim+chi_tra+eng" />
@@ -147,7 +165,7 @@
       ref="singleInput"
       type="file"
       style="display: none"
-      accept=".pdf,.jpg,.jpeg,.tif,.tiff,.bmp,.png,.ofd"
+      accept=".pdf,.jpg,.jpeg,.tif,.tiff,.bmp,.png,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.ofd"
       @change="handleSingleSelect"
     />
     <input
@@ -155,7 +173,7 @@
       type="file"
       multiple
       style="display: none"
-      accept=".pdf,.jpg,.jpeg,.tif,.tiff,.bmp,.png,.ofd"
+      accept=".pdf,.jpg,.jpeg,.tif,.tiff,.bmp,.png,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.ofd"
       @change="handleBatchSelect"
     />
   </div>
@@ -178,6 +196,9 @@ const activeTab = ref('single')
 const singleFile = ref(null)
 const batchFiles = ref([])
 const ocrLanguage = ref('chi_sim+chi_tra+eng')
+const outputMode = ref('double')
+const batchOutputMode = ref('double')
+const convertController = ref(null)
 
 // 监听标签切换，自动过滤已选文件，仅保留支持 OFD 的类型
 watch(activeTab, (newTab) => {
@@ -239,12 +260,11 @@ const isPowerPoint = (fileName) => {
   return ['ppt', 'pptx'].includes(ext)
 }
 
-// 支持转换为 OFD 的文件后缀
+// 支持转换的文件后缀（PDF/图片/Office/OFD，OFD 模式下 Office 先经 LibreOffice 中转）
 const SUPPORTED_OFD_FORMATS = [
   'pdf',
-  // 图片
   'jpg', 'jpeg', 'tif', 'tiff', 'bmp', 'png',
-  // OFD 文件（如果需要直接上传 OFD）
+  'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
   'ofd'
 ]
 
@@ -392,6 +412,7 @@ const startConvert = async () => {
     const formData = new FormData()
     formData.append('file', singleFile.value)
     formData.append('ocrLanguage', ocrLanguage.value)
+    formData.append('outputMode', outputMode.value)
     const operator = operatorName.value.trim() || 'anonymous'
     formData.append('operator', operator)
     // 通过 signal 传递取消控制
@@ -427,6 +448,7 @@ const startBatchConvert = async () => {
       formData.append('files', file)
     })
     formData.append('ocrLanguage', batchOcrLanguage.value)
+    formData.append('outputMode', batchOutputMode.value)
 
     // 添加操作人信息
     const operator = batchOperatorName.value.trim() || 'anonymous'

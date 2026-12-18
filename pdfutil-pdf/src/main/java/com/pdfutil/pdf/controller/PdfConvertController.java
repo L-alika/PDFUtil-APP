@@ -230,7 +230,14 @@ public class PdfConvertController extends BaseController {
             @RequestParam(value = "outputDir", required = false) String outputDir,
             @RequestParam(value = "ocrLanguage", defaultValue = "chi_sim+chi_tra+eng") String ocrLanguage,
             @RequestParam(value = "operator", required = false, defaultValue = "anonymous") String operator,
-            @RequestParam(value = "originalFilename", required = false) String originalFilename) {
+            @RequestParam(value = "originalFilename", required = false) String originalFilename,
+            @RequestParam(value = "outputMode", required = false, defaultValue = "double") String outputMode) {
+
+        String mode = normalizeUploadOutputMode(outputMode);
+        if (mode == null) {
+            return AjaxResult.error("不支持的输出模式: " + outputMode
+                    + "（支持 double/single/double_ofd/single_ofd，合并请使用目录转换）");
+        }
 
         if (file.isEmpty()) {
             return AjaxResult.error("请选择要上传的文件");
@@ -242,8 +249,8 @@ public class PdfConvertController extends BaseController {
             String fileName = StringUtils.isNotEmpty(originalFilename) ? originalFilename : file.getOriginalFilename();
             String extension = getFileExtension(fileName).toLowerCase();
 
-            if (!Arrays.asList("pdf", "jpg", "jpeg", "tif", "tiff", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "ofd").contains(extension)) {
-                return AjaxResult.error("不支持的文件格式，仅支持PDF、JPG、JPEG、TIF、DOC、DOCX、OFD格式");
+            if (!Arrays.asList("pdf", "jpg", "jpeg", "tif", "tiff", "png", "bmp", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "ofd").contains(extension)) {
+                return AjaxResult.error("不支持的文件格式，仅支持PDF、JPG、JPEG、TIF、PNG、BMP、Office文档、OFD格式");
             }
 
             // 【安全修复】验证文件名安全性，防止路径遍历注入
@@ -293,7 +300,7 @@ public class PdfConvertController extends BaseController {
             String baseFileName = FileNameValidator.sanitizeFileName(
                 originalFileNameForTarget.substring(0, originalFileNameForTarget.lastIndexOf('.'))
             );
-            String targetExt = "ofd".equals(extension) ? ".ofd" : ".pdf";
+            String targetExt = (mode.endsWith("_ofd") || "ofd".equals(extension)) ? ".ofd" : ".pdf";
             String targetFileName = baseFileName + targetExt;
             String targetFilePath = finalOutputDir + File.separator + targetFileName;
 
@@ -305,7 +312,7 @@ public class PdfConvertController extends BaseController {
 
             record.setTargetFileName(targetFileName);
             record.setTargetFilePath(targetFilePath);
-            record.setConvertType(getConvertType(extension));
+            record.setConvertType(getConvertType(extension, targetExt));
             record.setStatus("0"); // 待处理
             // 优先使用前端传递的操作人，其次使用登录用户，最后使用 anonymous
             String createBy = StringUtils.isNotEmpty(operator) ? operator :
@@ -351,7 +358,8 @@ public class PdfConvertController extends BaseController {
                     pdfConvertService.convertToDirectory(
                             sourcePath,
                             finalOutputDir,
-                            finalRecord.getSourceFileName()  // 传递原始文件名，确保输出文件名正确
+                            finalRecord.getSourceFileName(),  // 传递原始文件名，确保输出文件名正确
+                            mode
                     );
 
                     long endTime = System.currentTimeMillis();
@@ -404,8 +412,14 @@ public class PdfConvertController extends BaseController {
             @RequestParam("files") MultipartFile[] files,
             @RequestParam(value = "outputDir", required = false) String outputDir,
             @RequestParam(value = "ocrLanguage", defaultValue = "chi_sim+chi_tra+eng") String ocrLanguage,
-            @RequestParam(value = "operator", required = false, defaultValue = "anonymous") String operator) {
+            @RequestParam(value = "operator", required = false, defaultValue = "anonymous") String operator,
+            @RequestParam(value = "outputMode", required = false, defaultValue = "double") String outputMode) {
 
+        String mode = normalizeUploadOutputMode(outputMode);
+        if (mode == null) {
+            return AjaxResult.error("不支持的输出模式: " + outputMode
+                    + "（支持 double/single/double_ofd/single_ofd，合并请使用目录转换）");
+        }
         if (files == null || files.length == 0) {
             return AjaxResult.error("请选择要上传的文件");
         }
@@ -438,7 +452,7 @@ public class PdfConvertController extends BaseController {
                     String extension = getFileExtension(fileName).toLowerCase();
 
                     // 批量上传支持 Office 文档格式和 OFD
-                    if (!Arrays.asList("pdf", "jpg", "jpeg", "tif", "tiff",
+                    if (!Arrays.asList("pdf", "jpg", "jpeg", "tif", "tiff", "png", "bmp",
                                       "doc", "docx", "xls", "xlsx", "ppt", "pptx",
                                       "odt", "ods", "odp", "rtf", "ofd").contains(extension)) {
                         log.warn("批量上传中不支持的文件格式: {} (扩展名: {})", fileName, extension);
@@ -473,7 +487,7 @@ public class PdfConvertController extends BaseController {
                     String baseFileName = FileNameValidator.sanitizeFileName(
                         originalFileNameForTarget.substring(0, originalFileNameForTarget.lastIndexOf('.'))
                     );
-                    String targetExt = "ofd".equals(extension) ? ".ofd" : ".pdf";
+                    String targetExt = (mode.endsWith("_ofd") || "ofd".equals(extension)) ? ".ofd" : ".pdf";
                     String targetFileName = baseFileName + targetExt;
                     String targetFilePath = finalOutputDir + File.separator + targetFileName;
 
@@ -489,7 +503,7 @@ public class PdfConvertController extends BaseController {
                     record.setSourceFilePath(sourcePath);
                     record.setTargetFileName(targetFileName);
                     record.setTargetFilePath(targetFilePath);
-                    record.setConvertType(getConvertType(extension));
+                    record.setConvertType(getConvertType(extension, targetExt));
                     record.setStatus("0");
                     // 优先使用前端传递的操作人，其次使用登录用户，最后使用 anonymous
                     String createBy = StringUtils.isNotEmpty(operator) ? operator :
@@ -551,7 +565,8 @@ public class PdfConvertController extends BaseController {
                             pdfConvertService.convertToDirectory(
                                     finalBatchRecord.getSourceFilePath(),
                                     finalOutputDir,
-                                    finalBatchRecord.getSourceFileName()  // 传递原始文件名，确保输出文件名正确
+                                    finalBatchRecord.getSourceFileName(),  // 传递原始文件名，确保输出文件名正确
+                                    mode
                             );
 
                             long endTime = System.currentTimeMillis();
@@ -1190,10 +1205,34 @@ public class PdfConvertController extends BaseController {
         return outputDir;
     }
 
+    /** 上传入口输出模式校验，非法返回 null */
+    private String normalizeUploadOutputMode(String outputMode) {
+        String mode = StringUtils.isEmpty(outputMode) ? "double" : outputMode.trim().toLowerCase();
+        return Arrays.asList("double", "single", "double_ofd", "single_ofd").contains(mode)
+                ? mode : null;
+    }
+
+    private String getConvertType(String extension, String targetExt) {
+        String type = getConvertType(extension);
+        if (".ofd".equals(targetExt)) {
+            if ("PDF-DOUBLE".equals(type) || "UNKNOWN".equals(type)) {
+                return "OFD-DOUBLE";
+            }
+            if (type.endsWith("-PDF")) {
+                return type.substring(0, type.length() - 4) + "-OFD";
+            }
+        }
+        return type;
+    }
+
     private String getConvertType(String extension) {
         switch (extension) {
             case "ofd":
                 return "OFD-DOUBLE";
+            case "png":
+                return "PNG-PDF";
+            case "bmp":
+                return "BMP-PDF";
             case "pdf":
                 return "PDF-DOUBLE";
             case "jpg":
