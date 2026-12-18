@@ -1,8 +1,9 @@
 package com.pdfutil.pdf.dao;
 
 import com.alibaba.fastjson.JSON;
-import com.pdfutil.pdf.utils.AtomicFileWriter;
 import com.pdfutil.pdf.domain.DocInfo;
+import com.pdfutil.pdf.utils.CoalescingJsonPersister;
+import com.pdfutil.pdf.utils.TextMatch;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -13,12 +14,12 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 import javax.annotation.PostConstruct;
+import javax.annotation.PreDestroy;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.stream.Collectors;
 
 /**
  * 文档信息 DAO 数据库访问层
@@ -39,6 +40,7 @@ public class DocInfoDao {
 
     private final Map<String, DocInfo> localCache = new ConcurrentHashMap<>();
     private File storageFile;
+    private CoalescingJsonPersister persister;
 
     @PostConstruct
     public void init() {
@@ -48,6 +50,8 @@ public class DocInfoDao {
                 dir.mkdirs();
             }
             storageFile = new File(dir, "doc_infos.json");
+            persister = new CoalescingJsonPersister(storageFile.toPath(),
+                    () -> new ArrayList<>(localCache.values()));
             if (storageFile.exists()) {
                 String json = Files.readString(storageFile.toPath(), StandardCharsets.UTF_8);
                 List<DocInfo> list = JSON.parseArray(json, DocInfo.class);
@@ -66,14 +70,32 @@ public class DocInfoDao {
         }
     }
 
-    private synchronized void persistLocal() {
-        if (storageFile == null) return;
-        try {
-            String json = JSON.toJSONString(new ArrayList<>(localCache.values()), true);
-            AtomicFileWriter.writeString(storageFile.toPath(), json);
-        } catch (Exception e) {
-            log.error("持久化本地文档记录失败: {}", e.getMessage());
-        }
+    /** 合并落盘：批量写入不再逐条全量重写 doc_infos.json（见 CoalescingJsonPersister）。 */
+    private void persistLocal() {
+        if (persister != null) persister.markDirty();
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        if (persister != null) persister.flushNow();
+    }
+
+    private boolean matchesLocal(DocInfo d, String keyword, String archiveCode,
+                                 String status, String folderId) {
+        return (keyword == null || keyword.isEmpty()
+                    || TextMatch.containsIgnoreCase(d.getFileName(), keyword))
+                && (archiveCode == null || archiveCode.isEmpty()
+                    || (d.getArchiveCode() != null && d.getArchiveCode().contains(archiveCode)))
+                && (status == null || status.isEmpty() || status.equalsIgnoreCase(d.getStatus()))
+                && (folderId == null || folderId.isEmpty() || "ALL".equalsIgnoreCase(folderId)
+                    || Objects.equals(folderId, d.getFolderId()));
+    }
+
+    private static int compareCreateTimeDesc(DocInfo a, DocInfo b) {
+        if (a.getCreateTime() == null && b.getCreateTime() == null) return 0;
+        if (a.getCreateTime() == null) return 1;
+        if (b.getCreateTime() == null) return -1;
+        return b.getCreateTime().compareTo(a.getCreateTime());
     }
 
     public int insert(DocInfo doc) {
@@ -179,19 +201,27 @@ public class DocInfoDao {
             }
         }
 
-        // 本地降级过滤
-        return localCache.values().stream()
-                .filter(d -> keyword == null || keyword.isEmpty() || (d.getFileName() != null && d.getFileName().toLowerCase().contains(keyword.toLowerCase())))
-                .filter(d -> archiveCode == null || archiveCode.isEmpty() || (d.getArchiveCode() != null && d.getArchiveCode().contains(archiveCode)))
-                .filter(d -> status == null || status.isEmpty() || status.equalsIgnoreCase(d.getStatus()))
-                .filter(d -> folderId == null || folderId.isEmpty() || "ALL".equalsIgnoreCase(folderId) || Objects.equals(folderId, d.getFolderId()))
-                .sorted((a, b) -> {
-                    if (a.getCreateTime() == null || b.getCreateTime() == null) return 0;
-                    return b.getCreateTime().compareTo(a.getCreateTime());
-                })
-                .skip((long) (Math.max(1, page) - 1) * pageSize)
-                .limit(pageSize)
-                .collect(Collectors.toList());
+        // 本地降级过滤：只保留 offset+pageSize 条的最小堆，避免对全部命中
+        // 结果排序 O(M log M)；堆内维护创建时间最小者，扫描 O(N log K)，K=页尾位置。
+        if (pageSize <= 0) return new ArrayList<>();
+        long offset = (long) (Math.max(1, page) - 1) * pageSize;
+        int keep = (int) Math.min(Integer.MAX_VALUE, offset + pageSize);
+        PriorityQueue<DocInfo> heap = new PriorityQueue<>(
+                Comparator.comparing(DocInfo::getCreateTime,
+                        Comparator.nullsFirst(Date::compareTo)));
+        for (DocInfo d : localCache.values()) {
+            if (!matchesLocal(d, keyword, archiveCode, status, folderId)) continue;
+            if (heap.size() < keep) {
+                heap.offer(d);
+            } else if (compareCreateTimeDesc(d, heap.peek()) < 0) {
+                heap.poll();
+                heap.offer(d);
+            }
+        }
+        List<DocInfo> top = new ArrayList<>(heap);
+        top.sort(DocInfoDao::compareCreateTimeDesc);
+        if (offset >= top.size()) return new ArrayList<>();
+        return new ArrayList<>(top.subList((int) offset, top.size()));
     }
 
     public int count(String keyword, String archiveCode, String status, String deptId, String folderId) {
@@ -227,12 +257,11 @@ public class DocInfoDao {
             }
         }
 
-        return (int) localCache.values().stream()
-                .filter(d -> keyword == null || keyword.isEmpty() || (d.getFileName() != null && d.getFileName().toLowerCase().contains(keyword.toLowerCase())))
-                .filter(d -> archiveCode == null || archiveCode.isEmpty() || (d.getArchiveCode() != null && d.getArchiveCode().contains(archiveCode)))
-                .filter(d -> status == null || status.isEmpty() || status.equalsIgnoreCase(d.getStatus()))
-                .filter(d -> folderId == null || folderId.isEmpty() || "ALL".equalsIgnoreCase(folderId) || Objects.equals(folderId, d.getFolderId()))
-                .count();
+        int total = 0;
+        for (DocInfo d : localCache.values()) {
+            if (matchesLocal(d, keyword, archiveCode, status, folderId)) total++;
+        }
+        return total;
     }
 
     /** 全部现存文档 id（无分页上限）。DB 与本地缓存取并集，避免任一侧缺失导致元数据被误判为已删而静默丢失。 */
@@ -250,7 +279,11 @@ public class DocInfoDao {
 
     public int deleteById(String id) {
         localCache.remove(id);
-        persistLocal();
+        // 删除强制落盘，避免崩溃后已删文档复活
+        if (persister != null) {
+            persister.markDirty();
+            persister.flushNow();
+        }
 
         if (jdbcTemplate != null) {
             try {

@@ -22,6 +22,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.ResolverStyle;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -37,6 +38,26 @@ public class MetadataService {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Set<String> TYPES = new HashSet<>(Arrays.asList("TEXT", "DATE", "ENUM", "NUMBER"));
     private static final Pattern KEY_RE = Pattern.compile("[A-Za-z][A-Za-z0-9_]{0,63}");
+    private static final Pattern EXTRACT_PLACEHOLDER =
+            Pattern.compile("\\{([A-Za-z][A-Za-z0-9_]*)}");
+    // DateTimeFormatter 线程安全且构建昂贵：批量校验时逐条 ofPattern 是纯浪费
+    private static final List<DateTimeFormatter> DATE_FORMATTERS = Arrays.asList(
+            DateTimeFormatter.ofPattern("uuuu-MM-dd").withResolverStyle(ResolverStyle.STRICT),
+            DateTimeFormatter.ofPattern("uuuu/MM/dd").withResolverStyle(ResolverStyle.STRICT),
+            DateTimeFormatter.ofPattern("uuuuMMdd").withResolverStyle(ResolverStyle.STRICT));
+    // 档号提取模式编译缓存：apply() 对每篇文档用同一模式调用 extract，
+    // 此前每篇都重新编译两条正则。模式来自模板配置，数量有限；超限清空防膨胀。
+    private static final Map<String, CompiledExtract> EXTRACT_CACHE = new ConcurrentHashMap<>();
+
+    private static final class CompiledExtract {
+        final Pattern pattern;
+        final List<String> keys;
+
+        CompiledExtract(Pattern pattern, List<String> keys) {
+            this.pattern = pattern;
+            this.keys = keys;
+        }
+    }
 
     @Value("${pdfutil.pdf.dataDir:${user.home}/.pdfutil/data}")
     private String dataDir;
@@ -277,21 +298,29 @@ public class MetadataService {
     public static Map<String, String> extract(String source, String pattern) {
         Map<String, String> out = new LinkedHashMap<>();
         if (source == null || pattern == null) return out;
-        Matcher pm = Pattern.compile("\\{([A-Za-z][A-Za-z0-9_]*)}").matcher(pattern);
-        StringBuilder regex = new StringBuilder("^");
-        List<String> keys = new ArrayList<>();
-        int last = 0;
-        while (pm.find()) {
-            regex.append(Pattern.quote(pattern.substring(last, pm.start())));
-            regex.append("(.+?)");
-            keys.add(pm.group(1));
-            last = pm.end();
+        CompiledExtract compiled = EXTRACT_CACHE.get(pattern);
+        if (compiled == null) {
+            Matcher pm = EXTRACT_PLACEHOLDER.matcher(pattern);
+            StringBuilder regex = new StringBuilder("^");
+            List<String> keys = new ArrayList<>();
+            int last = 0;
+            while (pm.find()) {
+                regex.append(Pattern.quote(pattern.substring(last, pm.start())));
+                regex.append("(.+?)");
+                keys.add(pm.group(1));
+                last = pm.end();
+            }
+            regex.append(Pattern.quote(pattern.substring(last))).append("$");
+            compiled = new CompiledExtract(
+                    keys.isEmpty() ? null : Pattern.compile(regex.toString()), keys);
+            if (EXTRACT_CACHE.size() > 128) EXTRACT_CACHE.clear();
+            EXTRACT_CACHE.put(pattern, compiled);
         }
-        regex.append(Pattern.quote(pattern.substring(last))).append("$");
-        if (keys.isEmpty()) return out;
-        Matcher m = Pattern.compile(regex.toString()).matcher(source.trim());
+        if (compiled.keys.isEmpty()) return out;
+        Matcher m = compiled.pattern.matcher(source.trim());
         if (!m.matches()) return out;
-        for (int i = 0; i < keys.size(); i++) out.put(keys.get(i), m.group(i + 1).trim());
+        for (int i = 0; i < compiled.keys.size(); i++)
+            out.put(compiled.keys.get(i), m.group(i + 1).trim());
         // 档号整体回填（模式提取成功时源串即档号）
         out.putIfAbsent("danghao", source.trim());
         return out;
@@ -360,10 +389,9 @@ public class MetadataService {
     static LocalDate parseDate(String v) {
         // STRICT + uuuu（yyyy 是 year-of-era，严格模式下无 era 会解析失败）：
         // 2024-02-31 等不可能日期直接报错，不再被 SMART 规范化放行
-        for (String p : new String[]{"uuuu-MM-dd", "uuuu/MM/dd", "uuuuMMdd"}) {
+        for (DateTimeFormatter formatter : DATE_FORMATTERS) {
             try {
-                return LocalDate.parse(v, DateTimeFormatter.ofPattern(p)
-                        .withResolverStyle(ResolverStyle.STRICT));
+                return LocalDate.parse(v, formatter);
             } catch (Exception ignored) {}
         }
         return null;
@@ -672,7 +700,9 @@ public class MetadataService {
             Path dir = Paths.get(dataDir);
             Files.createDirectories(dir);
             Path tmp = dir.resolve(name + ".tmp");
-            MAPPER.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), value);
+            // 紧凑格式：doc-metadata.json 在 10 万条量级时 pretty 格式多写约 1/4 字节，
+            // 且每次保存全量重写；解析等价，旧文件可直接读。
+            MAPPER.writeValue(tmp.toFile(), value);
             try {
                 Files.move(tmp, dir.resolve(name), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (AtomicMoveNotSupportedException e) {

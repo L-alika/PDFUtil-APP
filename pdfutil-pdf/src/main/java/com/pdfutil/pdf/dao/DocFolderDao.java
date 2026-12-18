@@ -1,8 +1,8 @@
 package com.pdfutil.pdf.dao;
 
 import com.alibaba.fastjson.JSON;
-import com.pdfutil.pdf.utils.AtomicFileWriter;
 import com.pdfutil.pdf.domain.DocFolder;
+import com.pdfutil.pdf.utils.CoalescingJsonPersister;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -13,6 +13,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 import javax.annotation.PostConstruct;
+import javax.annotation.PreDestroy;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -39,6 +40,7 @@ public class DocFolderDao {
 
     private final Map<String, DocFolder> localCache = new ConcurrentHashMap<>();
     private File storageFile;
+    private CoalescingJsonPersister persister;
 
     @PostConstruct
     public void init() {
@@ -48,6 +50,8 @@ public class DocFolderDao {
                 dir.mkdirs();
             }
             storageFile = new File(dir, "doc_folders.json");
+            persister = new CoalescingJsonPersister(storageFile.toPath(),
+                    () -> new ArrayList<>(localCache.values()));
             if (storageFile.exists()) {
                 String json = Files.readString(storageFile.toPath(), StandardCharsets.UTF_8);
                 List<DocFolder> list = JSON.parseArray(json, DocFolder.class);
@@ -64,14 +68,14 @@ public class DocFolderDao {
         }
     }
 
-    private synchronized void persistLocal() {
-        if (storageFile == null) return;
-        try {
-            String json = JSON.toJSONString(new ArrayList<>(localCache.values()), true);
-            AtomicFileWriter.writeString(storageFile.toPath(), json);
-        } catch (Exception e) {
-            log.error("持久化本地目录文件夹失败: {}", e.getMessage());
-        }
+    /** 合并落盘（见 CoalescingJsonPersister）。 */
+    private void persistLocal() {
+        if (persister != null) persister.markDirty();
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        if (persister != null) persister.flushNow();
     }
 
     public List<DocFolder> listAll() {
@@ -138,7 +142,11 @@ public class DocFolderDao {
         for (String delId : toDeleteIds) {
             localCache.remove(delId);
         }
-        persistLocal();
+        // 删除强制落盘，避免崩溃后已删目录复活
+        if (persister != null) {
+            persister.markDirty();
+            persister.flushNow();
+        }
 
         if (jdbcTemplate != null) {
             try {
@@ -151,11 +159,23 @@ public class DocFolderDao {
         return toDeleteIds.size();
     }
 
+    /**
+     * 收集全部后代目录 id：先建 parentId -> 子 id 索引再迭代遍历，
+     * O(F) 替代原递归逐层全表扫描 O(F^2)，且深目录树不再递归爆栈。
+     */
     private void collectDescendantIds(String parentId, Set<String> result) {
+        Map<String, List<String>> children = new HashMap<>();
         for (DocFolder f : localCache.values()) {
-            if (parentId.equals(f.getParentId()) && !result.contains(f.getId())) {
-                result.add(f.getId());
-                collectDescendantIds(f.getId(), result);
+            if (f.getParentId() != null) {
+                children.computeIfAbsent(f.getParentId(), k -> new ArrayList<>()).add(f.getId());
+            }
+        }
+        Deque<String> stack = new ArrayDeque<>(
+                children.getOrDefault(parentId, Collections.emptyList()));
+        while (!stack.isEmpty()) {
+            String current = stack.pop();
+            if (result.add(current)) {
+                stack.addAll(children.getOrDefault(current, Collections.emptyList()));
             }
         }
     }
