@@ -192,6 +192,7 @@ public class DocManagementController extends BaseController {
     public AjaxResult deleteDocument(@PathVariable("docId") String docId) {
         docInfoDao.deleteById(docId);
         docPageDao.deleteByDocId(docId);
+        if (metadataService != null) metadataService.deleteRecord(docId);
         return AjaxResult.success("文档删除成功");
     }
 

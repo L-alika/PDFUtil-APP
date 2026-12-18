@@ -20,6 +20,7 @@ import java.nio.file.*;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.ResolverStyle;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -177,12 +178,29 @@ public class MetadataService {
     }
 
     public List<DocMetadata> listRecords(String templateId) {
+        Set<String> existing = existingDocIds();
         synchronized (lock) {
             List<DocMetadata> out = new ArrayList<>();
             for (DocMetadata r : records.values())
-                if (templateId == null || templateId.equals(r.templateId)) out.add(copy(r));
+                // 已删文档的残留记录不进列表/目录导出
+                if (existing.contains(r.docId)
+                        && (templateId == null || templateId.equals(r.templateId))) out.add(copy(r));
             return out;
         }
+    }
+
+    /** 文档删除时清理其元数据记录，避免残留。 */
+    public void deleteRecord(String docId) {
+        synchronized (lock) {
+            if (records.remove(docId) != null) persistRecords();
+        }
+    }
+
+    private Set<String> existingDocIds() {
+        Set<String> ids = new HashSet<>();
+        for (DocInfo d : docInfoDao.findList(null, null, null, null, "ALL", 1, 100000))
+            if (d.getId() != null) ids.add(d.getId());
+        return ids;
     }
 
     public DocMetadata saveRecord(String docId, SaveRecordRequest req) {
@@ -285,10 +303,12 @@ public class MetadataService {
 
     public List<Issue> validate(String templateId, List<String> docIds) {
         Template t = requireTemplate(templateId);
+        Set<String> existing = existingDocIds();
         synchronized (lock) {
             List<DocMetadata> targets = new ArrayList<>();
             if (docIds == null || docIds.isEmpty()) {
-                for (DocMetadata r : records.values()) if (t.id.equals(r.templateId)) targets.add(r);
+                for (DocMetadata r : records.values())
+                    if (existing.contains(r.docId) && t.id.equals(r.templateId)) targets.add(r);
             } else {
                 for (String id : docIds) {
                     DocMetadata r = records.get(id);
@@ -302,6 +322,7 @@ public class MetadataService {
             // 档号重复：在全部记录范围内查
             Map<String, List<String>> byDanghao = new HashMap<>();
             for (DocMetadata r : records.values()) {
+                if (!existing.contains(r.docId)) continue;
                 String dh = trim(r.values.get("danghao"));
                 if (dh != null) byDanghao.computeIfAbsent(dh, k -> new ArrayList<>()).add(r.docId);
             }
@@ -339,9 +360,13 @@ public class MetadataService {
     }
 
     static LocalDate parseDate(String v) {
-        for (String p : new String[]{"yyyy-MM-dd", "yyyy/MM/dd", "yyyyMMdd"}) {
-            try { return LocalDate.parse(v, DateTimeFormatter.ofPattern(p)); }
-            catch (Exception ignored) {}
+        // STRICT + uuuu（yyyy 是 year-of-era，严格模式下无 era 会解析失败）：
+        // 2024-02-31 等不可能日期直接报错，不再被 SMART 规范化放行
+        for (String p : new String[]{"uuuu-MM-dd", "uuuu/MM/dd", "uuuuMMdd"}) {
+            try {
+                return LocalDate.parse(v, DateTimeFormatter.ofPattern(p)
+                        .withResolverStyle(ResolverStyle.STRICT));
+            } catch (Exception ignored) {}
         }
         return null;
     }
@@ -403,7 +428,7 @@ public class MetadataService {
         return "\"" + v.replace("\"", "\"\"") + "\"";
     }
 
-    /** 导入 Excel/CSV 回填：按档号或文件名匹配文档；列名认字段 label 或 key。 */
+    /** 导入 Excel/CSV 回填：优先按导出的文档ID匹配，其次唯一档号/文件名；歧义跳过并报告。列名认字段 label 或 key。 */
     public Map<String, Object> importCatalog(String templateId, String fileName, InputStream in) throws IOException {
         Template t = requireTemplate(templateId);
         List<List<String>> table = fileName != null && fileName.toLowerCase().endsWith(".csv")
@@ -412,10 +437,11 @@ public class MetadataService {
         if (table.isEmpty()) throw new IllegalArgumentException("导入文件为空");
         List<String> header = table.get(0);
         Map<Integer, String> colField = new HashMap<>();
-        int fileNameCol = -1;
+        int fileNameCol = -1, docIdCol = -1;
         for (int i = 0; i < header.size(); i++) {
             String h = header.get(i) == null ? "" : header.get(i).trim();
             if (h.equals("文件名")) { fileNameCol = i; continue; }
+            if (h.equals("文档ID") || h.equals("docId")) { docIdCol = i; continue; }
             for (FieldDef f : t.fields)
                 if (h.equals(f.label) || h.equals(f.key)) colField.put(i, f.key);
         }
@@ -423,19 +449,24 @@ public class MetadataService {
             throw new IllegalArgumentException("导入文件列与模板字段不匹配，未识别到任何字段列（表头应为模板字段名）");
 
         List<DocInfo> allDocs = docInfoDao.findList(null, null, null, null, "ALL", 1, 100000);
-        Map<String, DocInfo> byFileName = new HashMap<>(), byArchive = new HashMap<>();
+        Map<String, DocInfo> byId = new HashMap<>();
+        Map<String, List<DocInfo>> byFileName = new HashMap<>(), byArchive = new HashMap<>();
         for (DocInfo d : allDocs) {
-            if (d.getFileName() != null) byFileName.putIfAbsent(d.getFileName(), d);
-            if (d.getArchiveCode() != null) byArchive.putIfAbsent(d.getArchiveCode().trim(), d);
+            if (d.getId() != null) byId.put(d.getId(), d);
+            if (d.getFileName() != null)
+                byFileName.computeIfAbsent(d.getFileName(), k -> new ArrayList<>()).add(d);
+            if (d.getArchiveCode() != null && !d.getArchiveCode().trim().isEmpty())
+                byArchive.computeIfAbsent(d.getArchiveCode().trim(), k -> new ArrayList<>()).add(d);
         }
         int matched = 0;
         List<String> unmatched = new ArrayList<>();
         synchronized (lock) {
-            // 已有著录的档号也可匹配
-            Map<String, String> docIdByDanghao = new HashMap<>();
+            // 已有著录的档号也可匹配（仅现存文档；同档号多条视为歧义）
+            Map<String, List<String>> docIdsByDanghao = new HashMap<>();
             for (DocMetadata r : records.values()) {
+                if (!byId.containsKey(r.docId)) continue;
                 String dh = trim(r.values.get("danghao"));
-                if (dh != null) docIdByDanghao.putIfAbsent(dh, r.docId);
+                if (dh != null) docIdsByDanghao.computeIfAbsent(dh, k -> new ArrayList<>()).add(r.docId);
             }
             for (int r = 1; r < table.size(); r++) {
                 List<String> row = table.get(r);
@@ -445,14 +476,38 @@ public class MetadataService {
                     if (v != null) vals.put(e.getValue(), v);
                 }
                 if (vals.isEmpty()) continue;
-                DocInfo doc = null;
                 String dh = vals.get("danghao");
-                if (dh != null && byArchive.containsKey(dh)) doc = byArchive.get(dh);
-                if (doc == null && fileNameCol >= 0 && fileNameCol < row.size())
-                    doc = byFileName.get(trim(row.get(fileNameCol)));
-                String docId = doc != null ? doc.getId() : (dh == null ? null : docIdByDanghao.get(dh));
+                String rowDocId = docIdCol >= 0 && docIdCol < row.size() ? trim(row.get(docIdCol)) : null;
+                String rowFileName = fileNameCol >= 0 && fileNameCol < row.size()
+                        ? trim(row.get(fileNameCol)) : null;
+                DocInfo doc = null;
+                String ambiguous = null;
+                if (rowDocId != null) {
+                    // 导出文件带文档ID 时优先按 ID 精确匹配；ID 不存在不退回猜测，避免写错文档
+                    doc = byId.get(rowDocId);
+                    if (doc == null) {
+                        unmatched.add("第" + (r + 1) + "行（文档ID=" + rowDocId + "）未匹配到文档，已跳过");
+                        continue;
+                    }
+                } else if (dh != null && byArchive.containsKey(dh)) {
+                    List<DocInfo> cands = byArchive.get(dh);
+                    if (cands.size() == 1) doc = cands.get(0);
+                    else ambiguous = "档号 " + dh + " 对应 " + cands.size() + " 个文档";
+                } else if (rowFileName != null && byFileName.containsKey(rowFileName)) {
+                    List<DocInfo> cands = byFileName.get(rowFileName);
+                    if (cands.size() == 1) doc = cands.get(0);
+                    else ambiguous = "文件名 " + rowFileName + " 对应 " + cands.size() + " 个文档";
+                }
+                String docId = doc != null ? doc.getId() : null;
+                if (docId == null && ambiguous == null && dh != null) {
+                    List<String> cands = docIdsByDanghao.getOrDefault(dh, Collections.emptyList());
+                    if (cands.size() == 1) { docId = cands.get(0); doc = byId.get(docId); }
+                    else if (cands.size() > 1) ambiguous = "档号 " + dh + " 已著录于 " + cands.size() + " 个文档";
+                }
                 if (docId == null) {
-                    unmatched.add("第" + (r + 1) + "行（档号=" + dh + "）未匹配到文档");
+                    unmatched.add(ambiguous != null
+                            ? "第" + (r + 1) + "行匹配歧义（" + ambiguous + "），已跳过，请补文档ID列后重导"
+                            : "第" + (r + 1) + "行（档号=" + dh + "）未匹配到文档");
                     continue;
                 }
                 DocMetadata rec = records.get(docId);
