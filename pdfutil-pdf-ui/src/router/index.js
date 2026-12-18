@@ -62,6 +62,12 @@ const routes = [
         name: 'PdfToolbox',
         component: () => import('@/views/pdf/Toolbox.vue'),
         meta: { title: 'PDF 工具箱' }
+      },
+      {
+        path: 'watch',
+        name: 'FolderWatch',
+        component: () => import('@/views/pdf/FolderWatch.vue'),
+        meta: { title: '文件夹监控' }
       }
     ]
   },

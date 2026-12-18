@@ -223,10 +223,72 @@ public class BatchTaskService {
             throw new IllegalArgumentException("目录中没有支持的文件");
         }
         sortFiles(fileList, sortRule);
+        return buildAndSubmit(null, inputDir, finalOutputDir, mode, filenamePrefix, filenameSuffix,
+                sortRule, folderCreateRule, pdfNameSource, splitType, splitStartPage, splitEndPage, fileList);
+    }
+
+    /**
+     * 以显式文件清单建任务（文件夹监控用）：只处理清单内文件，不扫描整个目录，
+     * 避免监控目录里已处理文件被重复转换。inputDir 仍传源目录，
+     * 供档号/保留路径类 folderCreateRule 计算相对路径。
+     */
+    public BatchTask createTaskForFiles(String name, String inputDir, String outputDir, String outputMode,
+                                        String filenamePrefix, String filenameSuffix, int sortRule,
+                                        int folderCreateRule, int pdfNameSource, List<File> files) {
+        if (StringUtils.isEmpty(inputDir)) {
+            throw new IllegalArgumentException("输入目录不能为空");
+        }
+        File inputDirectory = new File(inputDir);
+        if (!inputDirectory.exists() || !inputDirectory.isDirectory()) {
+            throw new IllegalArgumentException("输入目录不存在或不是目录: " + inputDir);
+        }
+        String mode = StringUtils.isEmpty(outputMode) ? "double" : outputMode.trim().toLowerCase();
+        if ("merge".equals(mode) || "merge_ofd".equals(mode)) {
+            throw new IllegalArgumentException("合并模式暂不支持任务中心，请使用原目录转换入口");
+        }
+        if (!SUPPORTED_MODES.contains(mode)) {
+            throw new IllegalArgumentException("不支持的输出模式: " + outputMode);
+        }
+        if (sortRule < 1 || sortRule > 4) {
+            throw new IllegalArgumentException("排序规则非法: " + sortRule);
+        }
+        if (folderCreateRule < 0 || folderCreateRule > 7) {
+            throw new IllegalArgumentException("文件夹创建规则非法: " + folderCreateRule);
+        }
+        String finalOutputDir = StringUtils.isNotEmpty(outputDir) ? outputDir : defaultOutputDir();
+        File outDir = new File(finalOutputDir);
+        if (!outDir.exists() && !outDir.mkdirs()) {
+            throw new IllegalArgumentException("输出目录创建失败: " + finalOutputDir);
+        }
+        if (!outDir.isDirectory() || !outDir.canWrite()) {
+            throw new IllegalArgumentException("输出目录不可写: " + finalOutputDir);
+        }
+        List<File> fileList = new ArrayList<>();
+        if (files != null) {
+            for (File f : files) {
+                if (f != null && f.isFile()
+                        && SUPPORTED_EXTS.contains("." + getFileExtension(f.getName()).toLowerCase())) {
+                    fileList.add(f);
+                }
+            }
+        }
+        if (fileList.isEmpty()) {
+            throw new IllegalArgumentException("没有可处理的文件");
+        }
+        sortFiles(fileList, sortRule);
+        return buildAndSubmit(name, inputDir, finalOutputDir, mode, filenamePrefix, filenameSuffix,
+                sortRule, folderCreateRule, pdfNameSource, null, null, null, fileList);
+    }
+
+    private BatchTask buildAndSubmit(String name, String inputDir, String finalOutputDir, String mode,
+                                     String filenamePrefix, String filenameSuffix, int sortRule,
+                                     int folderCreateRule, int pdfNameSource, String splitType,
+                                     Integer splitStartPage, Integer splitEndPage, List<File> fileList) {
 
         BatchTask task = new BatchTask();
         task.setId(UUID.randomUUID().toString());
-        task.setName(inputDirectory.getName() + "（" + fileList.size() + " 个文件）");
+        task.setName(StringUtils.isNotEmpty(name) ? name
+                : new File(inputDir).getName() + "（" + fileList.size() + " 个文件）");
         task.setStatus("QUEUED");
         long now = System.currentTimeMillis();
         task.setCreatedAt(now);
