@@ -11,6 +11,8 @@ import com.pdfutil.common.enums.BusinessType;
 import com.pdfutil.common.utils.FileNameValidator;
 import com.pdfutil.common.utils.StringUtils;
 import com.pdfutil.pdf.domain.PdfConvertRecord;
+import com.pdfutil.pdf.domain.BatchTask;
+import com.pdfutil.pdf.service.BatchTaskService;
 import com.pdfutil.pdf.service.FileStatsService;
 import com.pdfutil.pdf.service.IPdfConvertRecordService;
 import com.pdfutil.pdf.service.PdfConvertSimpleService;
@@ -66,6 +68,9 @@ public class DesktopApiController extends BaseController {
 
     @Autowired
     private FileStatsService fileStatsService;
+
+    @Autowired
+    private BatchTaskService batchTaskService;
 
     private static final int MAX_FAIL_REASON_LENGTH = 490;
     private static final int ARCHIVE_PREVIEW_DPI = 300;
@@ -674,6 +679,32 @@ public class DesktopApiController extends BaseController {
         currentBatchTaskId = taskId;
         taskCancelFlags.put(taskId, false);
         log.info("开始批量转换任务: taskId={}", taskId);
+
+        // 非合并模式接入批量任务中心：任务持久化，可暂停/续跑/失败重试；
+        // 合并模式仍走下方原有分组流程。记录仍逐文件写入，原轮询逻辑不受影响。
+        // 任务中心任务的结束清理不走下方 taskExecutor 的 finally，
+        // 由 activeBatchTaskId() 按任务真实状态判断并清掉 currentBatchTaskId。
+        if (!isMergeMode) {
+            try {
+                BatchTask batchTask = batchTaskService.createTask(inputDir, finalOutputDir, outputMode,
+                        filenamePrefix, filenameSuffix, sortRule, folderCreateRule, pdfNameSource,
+                        splitType, splitStartPage, splitEndPage);
+                currentBatchTaskId = batchTask.getId();
+                // 上面为旧流程预置的取消标志不再需要，避免泄漏并被误认作活动任务
+                taskCancelFlags.remove(taskId);
+                Map<String, Object> taskResult = new HashMap<>();
+                taskResult.put("fileCount", batchTask.getFiles().size());
+                taskResult.put("taskId", batchTask.getId());
+                taskResult.put("message", "已开始处理 " + batchTask.getFiles().size() + " 个文件");
+                return AjaxResult.success(taskResult);
+            } catch (IllegalArgumentException e) {
+                taskCancelFlags.remove(taskId);
+                if (taskId.equals(currentBatchTaskId)) {
+                    currentBatchTaskId = null;
+                }
+                return AjaxResult.error(e.getMessage());
+            }
+        }
 
         taskExecutor.submit(() -> {
             try {
@@ -1981,6 +2012,37 @@ public class DesktopApiController extends BaseController {
     }
 
     /**
+     * 当前活动批量任务 id；任务已结束（完成/取消）或指针过期时清掉
+     * currentBatchTaskId 并返回 null。
+     *
+     * 任务中心任务不走 taskExecutor，没有 finally 清理指针，因此这里按任务
+     * 真实状态判断：QUEUED/RUNNING/PAUSED 视为活动（PAUSED 保留指针以便
+     * cancel-convert 仍能取消），其余状态清指针。非任务中心任务（合并模式、
+     * 批量图片）以 taskCancelFlags 中存在标志为准，其 finally 自行清理。
+     * currentBatchTaskId 为 volatile；清指针前用 equals 复核，避免并发下
+     * 误清刚被新任务覆盖的指针。
+     */
+    private String activeBatchTaskId() {
+        String id = currentBatchTaskId;
+        if (id == null) {
+            return null;
+        }
+        BatchTask task = batchTaskService.findTask(id);
+        if (task != null) {
+            String status = task.getStatus();
+            if ("QUEUED".equals(status) || "RUNNING".equals(status) || "PAUSED".equals(status)) {
+                return id;
+            }
+        } else if (taskCancelFlags.containsKey(id)) {
+            return id;
+        }
+        if (id.equals(currentBatchTaskId)) {
+            currentBatchTaskId = null;
+        }
+        return null;
+    }
+
+    /**
      * 取消正在进行的转换任务
      *
      * @return 取消结果
@@ -1989,16 +2051,21 @@ public class DesktopApiController extends BaseController {
     public AjaxResult cancelConvert() {
         log.info("收到取消转换请求");
 
-        if (currentBatchTaskId == null) {
+        String activeTaskId = activeBatchTaskId();
+        if (activeTaskId == null) {
             return AjaxResult.error("当前没有正在进行的转换任务");
         }
 
-        // 设置取消标志
-        taskCancelFlags.put(currentBatchTaskId, true);
-        log.info("已设置取消标志: taskId={}", currentBatchTaskId);
+        // 任务中心任务走引擎取消（文件边界生效）；合并模式走原取消标志
+        try {
+            batchTaskService.cancelTask(activeTaskId);
+        } catch (IllegalArgumentException notBatchTask) {
+            taskCancelFlags.put(activeTaskId, true);
+        }
+        log.info("已设置取消标志: taskId={}", activeTaskId);
 
         Map<String, Object> result = new HashMap<>();
-        result.put("taskId", currentBatchTaskId);
+        result.put("taskId", activeTaskId);
         result.put("message", "已发送取消信号，正在停止转换...");
 
         return AjaxResult.success(result);
@@ -2062,9 +2129,19 @@ public class DesktopApiController extends BaseController {
      */
     @GetMapping("/convert-status")
     public AjaxResult getConvertStatus() {
+        String activeTaskId = activeBatchTaskId();
+        boolean converting = false;
+        if (activeTaskId != null) {
+            BatchTask task = batchTaskService.findTask(activeTaskId);
+            // 任务中心任务按真实状态：暂停不算正在转换（指针保留供取消）；
+            // 非任务中心任务（合并/批量图片）活动期间即视为正在转换
+            converting = task == null
+                    || "QUEUED".equals(task.getStatus())
+                    || "RUNNING".equals(task.getStatus());
+        }
         Map<String, Object> status = new HashMap<>();
-        status.put("isConverting", currentBatchTaskId != null);
-        status.put("taskId", currentBatchTaskId);
+        status.put("isConverting", converting);
+        status.put("taskId", activeTaskId);
         return AjaxResult.success(status);
     }
 

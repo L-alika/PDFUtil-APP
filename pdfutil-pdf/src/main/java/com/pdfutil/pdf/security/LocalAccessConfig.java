@@ -26,6 +26,7 @@ public class LocalAccessConfig implements WebMvcConfigurer {
         registry.addInterceptor(localAccessInterceptor)
                 .addPathPatterns(
                         "/api/server/doc/**",
+                        "/api/pdf/tasks/**",
                         "/api/license/generate",
                         "/api/license/unbind"
                 );
