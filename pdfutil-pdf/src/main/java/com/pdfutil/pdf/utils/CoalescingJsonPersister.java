@@ -86,10 +86,11 @@ public final class CoalescingJsonPersister {
     }
 
     private void scheduleLocked(long delayMs) {
-        if (scheduled != null && !scheduled.isDone()) {
-            if (delayMs > 0) {
-                return;
-            }
+        // 始终取消旧任务再重排：最小间隔 defer 时 scheduled 指向正在运行的任务本身，
+        // 若因其未完成而跳过调度，pending 数据可能无限期不落盘。cancel(false) 对
+        // 运行中任务无作用、不中断写盘（真正写盘前 scheduled 已置 null），对尚未
+        // 运行的任务则取消后按新延迟重排。调用方均持有 stateLock，竞态安全。
+        if (scheduled != null) {
             scheduled.cancel(false);
         }
         scheduled = SCHEDULER.schedule(() -> flush(false), delayMs, TimeUnit.MILLISECONDS);
