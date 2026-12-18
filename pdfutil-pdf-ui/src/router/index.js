@@ -28,6 +28,12 @@ const routes = [
         meta: { title: '文档管理' }
       },
       {
+        path: 'proofreading',
+        name: 'Proofreading',
+        component: () => import('@/views/pdf/Proofreading.vue'),
+        meta: { title: 'OCR 校对台' }
+      },
+      {
         path: 'search',
         name: 'Search',
         component: () => import('@/views/pdf/Search.vue'),

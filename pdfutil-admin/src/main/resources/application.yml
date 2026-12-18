@@ -31,6 +31,10 @@ pdfutil:
     # rapid 引擎模型缺失时自动回退 v5 -> v4；paddle 引擎 v6 需 paddleocr>=3.7，
     # 模型目录不完整时回退 v5（离线部署包 paddleocr 3.3.0 不支持 v6）
     ocrModelVersion: ${OCR_MODEL_VERSION:v6}
+    # OCR 校对台：重新识别/页面渲染 DPI、低置信度标色阈值
+    proofreading:
+      dpi: ${PROOFREADING_DPI:200}
+      lowConfidenceThreshold: ${PROOFREADING_LOW_CONFIDENCE:0.85}
     # RapidOCR/PaddleOCR脚本路径
     rapidOcrScriptPath: ${RAPIDOCR_SCRIPT:./scripts/rapidocr_wrapper.py}
     rapidOcrServiceScriptPath: ${RAPIDOCR_SERVICE_SCRIPT:./scripts/rapidocr_service.py}
