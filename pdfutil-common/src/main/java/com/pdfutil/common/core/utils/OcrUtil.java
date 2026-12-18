@@ -219,34 +219,6 @@ public class OcrUtil {
         return outputPdfPath;
     }
 
-    // 执行命令并打印 stdout/stderr
-    private static void execCommandWithLog(String command) throws Exception {
-        System.out.println("[SSH-CMD] " + command);
-
-        Process process = Runtime.getRuntime().exec(command);
-
-        String stdout = streamToString(process.getInputStream());
-        String stderr = streamToString(process.getErrorStream());
-        int exitCode = waitForProcess(process, 300, "远程SSH命令");
-
-        System.out.println("[SSH-OUT] " + stdout);
-        System.out.println("[SSH-ERR] " + stderr);
-
-        if (exitCode != 0) {
-            throw new RuntimeException("远程命令失败，exitCode=" + exitCode + ", err=" + stderr);
-        }
-    }
-
-    private static String streamToString(InputStream in) throws IOException {
-        BufferedReader reader = new BufferedReader(new InputStreamReader(in, "UTF-8"));
-        StringBuilder sb = new StringBuilder();
-        String line;
-        while ((line = reader.readLine()) != null) {
-            sb.append(line).append("\n");
-        }
-        return sb.toString();
-    }
-
     /**
      * 根据系统构造不同的 OCR 命令
      *
@@ -299,86 +271,20 @@ public class OcrUtil {
      * @throws InterruptedException 当等待进程完成被中断时抛出
      */
     private static void execCommand(String cmd) throws IOException, InterruptedException {
-        ProcessBuilder pb;
-
-        // 根据操作系统类型选择合适的命令解释器
-        if (isWindows()) {
-            pb = new ProcessBuilder("cmd", "/c", cmd);
-        } else {
-            pb = new ProcessBuilder("bash", "-c", cmd);
+        // 原实现先 readLine 读到 EOF 再 waitFor(超时)：进程挂死时 EOF 永不到来，
+        // 300 秒超时形同虚设。改走 ProcessManager（异步读流 + 真超时强杀）。
+        java.util.List<String> command = isWindows()
+                ? java.util.Arrays.asList("cmd", "/c", cmd)
+                : java.util.Arrays.asList("bash", "-c", cmd);
+        ProcessManager.ProcessResult result = ProcessManager.execute(command, null, 300_000L, true);
+        if (!result.getStdout().isEmpty()) {
+            System.out.println("[OCR-LOG] " + result.getStdout());
         }
-
-        pb.redirectErrorStream(true);
-
-        Process process = null;
-        BufferedReader br = null;
-
-        try {
-            process = pb.start();
-
-            // 读取命令执行的输出结果
-            br = new BufferedReader(
-                    new InputStreamReader(process.getInputStream(), "UTF-8")
-            );
-
-            String line;
-            StringBuilder output = new StringBuilder();
-            while ((line = br.readLine()) != null) {
-                output.append(line).append("\n");
-                System.out.println("[OCR-LOG] " + line);
-            }
-
-            int exitCode = waitForProcess(process, 300, "OCR命令");
-
-            if (exitCode != 0) {
-                throw new IOException("命令执行失败，exitCode=" + exitCode +
-                    ", command=" + cmd +
-                    ", output=" + output);
-            }
-        } finally {
-            // 【安全修复】确保资源被正确关闭
-            if (br != null) {
-                try {
-                    br.close();
-                } catch (IOException e) {
-                    System.err.println("关闭BufferedReader失败: " + e.getMessage());
-                }
-            }
-            if (process != null && process.isAlive()) {
-                process.destroyForcibly();
-            }
+        if (result.getExitCode() != 0) {
+            throw new IOException("命令执行失败，exitCode=" + result.getExitCode() +
+                ", command=" + cmd +
+                ", output=" + result.getStdout());
         }
-    }
-
-    /**
-     * 等待进程结束（带超时保护）
-     *
-     * @param process 进程对象
-     * @param timeoutSeconds 超时时间（秒）
-     * @param operation 操作描述（用于日志）
-     * @return 进程退出码
-     * @throws IOException 超时或进程异常时抛出
-     */
-    private static int waitForProcess(Process process, int timeoutSeconds, String operation) throws IOException, InterruptedException {
-        if (process == null) {
-            throw new IllegalArgumentException("进程对象不能为空");
-        }
-
-        boolean finished = process.waitFor(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS);
-        if (!finished) {
-            // 超时，强制终止进程
-            System.err.println("进程超时（" + timeoutSeconds + "秒），强制终止: " + operation);
-            process.destroyForcibly();
-            // 等待进程完全终止
-            try {
-                process.waitFor(2, java.util.concurrent.TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            throw new IOException("进程执行超时（超过" + timeoutSeconds + "秒）: " + operation);
-        }
-
-        return process.exitValue();
     }
 
     /**

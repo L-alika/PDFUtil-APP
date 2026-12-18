@@ -820,6 +820,11 @@ public class PdfConvertController extends BaseController {
             return;
         }
 
+        if (record.getTargetFilePath() == null) {
+            response.setContentType("application/json;charset=UTF-8");
+            response.getWriter().write("{\"code\":500,\"msg\":\"文件不存在\"}");
+            return;
+        }
         File file = new File(record.getTargetFilePath());
         if (!file.exists()) {
             response.setContentType("application/json;charset=UTF-8");
@@ -827,14 +832,18 @@ public class PdfConvertController extends BaseController {
             return;
         }
 
-        // 设置下载响应头
+        // 设置下载响应头（targetFileName 为空时回退实际文件名，避免 NPE）
+        String downloadName = record.getTargetFileName() != null
+                ? record.getTargetFileName() : file.getName();
         response.setContentType("application/octet-stream");
         response.setHeader("Content-Disposition",
-                "attachment; filename=" + new String(record.getTargetFileName().getBytes("UTF-8"), "ISO-8859-1"));
+                "attachment; filename=" + new String(downloadName.getBytes("UTF-8"), "ISO-8859-1"));
         response.setContentLengthLong(file.length());
 
-        // 复制文件到响应流
-        org.apache.commons.io.IOUtils.copy(new java.io.FileInputStream(file), response.getOutputStream());
+        // 复制文件到响应流；输入流必须关闭，否则每次下载泄漏一个文件句柄
+        try (java.io.InputStream in = new java.io.FileInputStream(file)) {
+            org.apache.commons.io.IOUtils.copy(in, response.getOutputStream());
+        }
         response.flushBuffer();
     }
 
@@ -925,7 +934,8 @@ public class PdfConvertController extends BaseController {
             log.warn("没有可导出的文件: {}", errorMessages);
             response.setContentType("application/json;charset=UTF-8");
             response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
-            response.getWriter().write("{\"code\":500,\"msg\":\"没有可导出的文件：" + String.join("; ", errorMessages) + "\"}");
+            response.getWriter().write("{\"code\":500,\"msg\":\"没有可导出的文件："
+                    + escapeJson(String.join("; ", errorMessages)) + "\"}");
             return;
         }
 
@@ -947,10 +957,23 @@ public class PdfConvertController extends BaseController {
             // 直接创建输出流到响应
             zos = new java.util.zip.ZipOutputStream(response.getOutputStream());
 
-            // 添加文件到ZIP
+            // 添加文件到ZIP。同名目标文件（同名源文件转换多次）直接 putNextEntry
+            // 会抛 ZipException 使整个导出在已写出半截 ZIP 后失败，需重命名去重。
+            java.util.Set<String> usedEntryNames = new java.util.HashSet<>();
             for (int i = 0; i < pdfFiles.size(); i++) {
                 File file = pdfFiles.get(i);
-                String fileName = fileNames.get(i);
+                String fileName = fileNames.get(i) != null ? fileNames.get(i) : file.getName();
+                if (!usedEntryNames.add(fileName)) {
+                    int dot = fileName.lastIndexOf('.');
+                    String base = dot > 0 ? fileName.substring(0, dot) : fileName;
+                    String ext = dot > 0 ? fileName.substring(dot) : "";
+                    int seq = 1;
+                    String candidate;
+                    do {
+                        candidate = base + " (" + seq++ + ")" + ext;
+                    } while (!usedEntryNames.add(candidate));
+                    fileName = candidate;
+                }
 
                 log.info("添加文件到ZIP [{}]: {} ({})", i + 1, fileName, file.length());
 
@@ -983,7 +1006,8 @@ public class PdfConvertController extends BaseController {
             if (!response.isCommitted()) {
                 response.setContentType("application/json;charset=UTF-8");
                 response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
-                response.getWriter().write("{\"code\":500,\"msg\":\"批量导出失败：" + e.getMessage() + "\"}");
+                response.getWriter().write("{\"code\":500,\"msg\":\"批量导出失败："
+                        + escapeJson(String.valueOf(e.getMessage())) + "\"}");
             }
         } finally {
             // 确保所有流都关闭
@@ -1296,6 +1320,12 @@ public class PdfConvertController extends BaseController {
             return "";
         }
         return fileName.substring(lastDotIndex + 1);
+    }
+
+    /** 手拼 JSON 错误响应时转义文件名/异常消息中的引号与反斜杠，避免非法 JSON。 */
+    private static String escapeJson(String value) {
+        return value == null ? "" : value.replace("\\", "\\\\")
+                .replace("\"", "\\\"").replace("\n", " ").replace("\r", " ");
     }
 
     /**

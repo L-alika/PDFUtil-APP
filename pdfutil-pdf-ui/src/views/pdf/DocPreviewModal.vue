@@ -933,7 +933,8 @@ const escapeHtml = (str) => {
 const highlightKeywordHtml = (text, keyword) => {
   if (!text) return ''
   if (!keyword || !keyword.trim()) return escapeHtml(text)
-  const cleanKw = keyword.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  // 文本已转义，关键词也须先转义再做正则转义，否则含 &<>"' 的关键词永远匹配不到
+  const cleanKw = escapeHtml(keyword.trim()).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const escaped = escapeHtml(text)
   const regex = new RegExp(`(${cleanKw})`, 'gi')
   return escaped.replace(regex, '<mark class="ocr-mark bg-amberWarm-200 text-amberWarm-900 px-1 py-0.5 rounded font-bold shadow-sm">$1</mark>')

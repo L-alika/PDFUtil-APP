@@ -21,7 +21,7 @@ public class FileNameValidator {
     // 危险字符模式：路径遍历、绝对路径、驱动器等
     private static final Pattern DANGEROUS_CHARS_PATTERN = Pattern.compile(
         ".*[\\\\/:*?\"<>|].*|" +                     // Windows/Linux路径分隔符和非法字符
-        "..|\\.\\.|%2e%2e|" +                        // 路径遍历 (包括URL编码)
+        "\\.\\.|%2e%2e|" +                        // 路径遍历 (包括URL编码)
         "^/|" +                                      // 绝对路径开头
         "^[a-zA-Z]:|" +                              // Windows驱动器 (C:, D:)
         "^\\\\\\\\|" +                               // UNC路径 (\\server\share)
@@ -136,13 +136,22 @@ public class FileNameValidator {
                                    .replaceAll("~", "_")
                                    .replaceAll("[`$]", "_");
 
-        // 限制长度
+        // 限制长度。扩展名本身超长时（如用户前缀含点号后跟长串）不能按
+        // 255-extension 计算基础名长度（会为负数抛 StringIndexOutOfBounds），
+        // 此时直接截断整体；无扩展名时也不应拼出尾随点号（Windows 会剥掉）。
         if (sanitized.length() > 255) {
-            String baseName = getBaseFileName(sanitized);
             String extension = getFileExtension(sanitized);
-            int maxBaseLength = 255 - extension.length() - 1;
-            sanitized = baseName.substring(0, maxBaseLength) + "." + extension;
+            if (extension.isEmpty() || extension.length() > 32) {
+                sanitized = sanitized.substring(0, 255);
+            } else {
+                String baseName = getBaseFileName(sanitized);
+                int maxBaseLength = 255 - extension.length() - 1;
+                sanitized = baseName.substring(0, Math.min(baseName.length(), maxBaseLength))
+                        + "." + extension;
+            }
         }
+        // 去掉尾随点号/空格：Windows 会静默剥掉，导致实际落盘名与记录名不一致
+        sanitized = sanitized.replaceAll("[. ]+$", "");
 
         return sanitized.isEmpty() ? "unnamed" : sanitized;
     }

@@ -10,10 +10,15 @@ const service = axios.create({
   timeout: 30000  // 默认30秒超时（文件上传接口单独配置）
 })
 
+// 并发请求共用进度条：计数归零才 done，避免先完成的请求关掉进度条
+let pendingRequests = 0
+const progressStart = () => { if (++pendingRequests === 1) NProgress.start() }
+const progressDone = () => { if (--pendingRequests <= 0) { pendingRequests = 0; NProgress.done() } }
+
 // 请求拦截器
 service.interceptors.request.use(
   config => {
-    NProgress.start()
+    progressStart()
     const token = getLocalToken()
     if (token) {
       config.headers[TOKEN_HEADER] = token
@@ -21,7 +26,7 @@ service.interceptors.request.use(
     return config
   },
   error => {
-    NProgress.done()
+    progressDone()
     console.error(error)
     return Promise.reject(error)
   }
@@ -30,7 +35,7 @@ service.interceptors.request.use(
 // 响应拦截器
 service.interceptors.response.use(
   response => {
-    NProgress.done()
+    progressDone()
     const res = response.data
 
     // 如果响应的是文件流，直接返回
@@ -38,16 +43,17 @@ service.interceptors.response.use(
       return response
     }
 
-    // 业务状态码判断
-    if (res.code === 0 || res.code === 200) {
+    // 业务状态码判断（res 可能为 null/纯文本，不能直接取 .code 掩盖真实响应）
+    if (res && (res.code === 0 || res.code === 200)) {
       return res
     } else {
-      ElMessage.error(res.msg || '请求失败')
-      return Promise.reject(new Error(res.msg || '请求失败'))
+      const msg = (res && res.msg) || '请求失败'
+      ElMessage.error(msg)
+      return Promise.reject(new Error(msg))
     }
   },
   error => {
-    NProgress.done()
+    progressDone()
     console.error('请求错误', error)
 
     if (error.response) {
@@ -71,7 +77,7 @@ service.interceptors.response.use(
           ElMessage.error('服务器内部错误')
           break
         default:
-          ElMessage.error(error.response.data.msg || '网络错误')
+          ElMessage.error((error.response.data && error.response.data.msg) || '网络错误')
       }
     } else {
       ElMessage.error('网络连接失败')

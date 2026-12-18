@@ -92,11 +92,17 @@ public class DocManagementController extends BaseController {
      */
     @PostMapping("/folders")
     public AjaxResult createFolder(@RequestBody DocFolder folder) {
-        if (folder.getName() == null || folder.getName().trim().isEmpty()) {
+        if (folder == null || folder.getName() == null || folder.getName().trim().isEmpty()) {
             return AjaxResult.error("文件夹名称不能为空");
         }
         if (folder.getParentId() == null || folder.getParentId().trim().isEmpty()) {
             folder.setParentId("0");
+        }
+        // 不接受客户端自带 id：与已有目录同 id 会覆盖缓存中的原目录，
+        // 自带 id=parentId 还能造出父子环使前端递归统计栈溢出
+        folder.setId(null);
+        if (!"0".equals(folder.getParentId()) && docFolderDao.findById(folder.getParentId()) == null) {
+            return AjaxResult.error("父文件夹不存在");
         }
         docFolderDao.insert(folder);
         return AjaxResult.success("目录创建成功", folder);
@@ -111,7 +117,7 @@ public class DocManagementController extends BaseController {
         if (existing == null) {
             return AjaxResult.error("文件夹不存在");
         }
-        if (folder.getName() != null && !folder.getName().trim().isEmpty()) {
+        if (folder != null && folder.getName() != null && !folder.getName().trim().isEmpty()) {
             existing.setName(folder.getName().trim());
         }
         docFolderDao.update(existing);
@@ -287,7 +293,9 @@ public class DocManagementController extends BaseController {
         }
         try {
             response.setContentType("application/pdf");
-            response.setHeader("Content-Disposition", "inline; filename=\"" + URLEncoder.encode(doc.getFileName(), StandardCharsets.UTF_8.name()) + "\"");
+            response.setHeader("Content-Disposition", "inline; filename=\""
+                    + URLEncoder.encode(doc.getFileName() != null ? doc.getFileName() : "preview.pdf",
+                            StandardCharsets.UTF_8.name()) + "\"");
             IOUtils.copy(is, response.getOutputStream());
             response.flushBuffer();
         } catch (Exception e) {
@@ -317,7 +325,9 @@ public class DocManagementController extends BaseController {
         }
         try {
             response.setContentType("application/octet-stream");
-            response.setHeader("Content-Disposition", "attachment; filename=\"" + URLEncoder.encode(doc.getFileName(), StandardCharsets.UTF_8.name()) + "\"");
+            response.setHeader("Content-Disposition", "attachment; filename=\""
+                    + URLEncoder.encode(doc.getFileName() != null ? doc.getFileName() : "download",
+                            StandardCharsets.UTF_8.name()) + "\"");
             IOUtils.copy(is, response.getOutputStream());
             response.flushBuffer();
         } catch (Exception e) {
@@ -343,10 +353,14 @@ public class DocManagementController extends BaseController {
      * 全文检索接口 (优先走 Elasticsearch，支持本地全文高亮降级)
      */
     @PostMapping("/search")
-    public AjaxResult searchFulltext(@RequestBody Map<String, Object> params) {
-        String keyword = (String) params.get("keyword");
-        String archiveCode = (String) params.get("archiveCode");
-        String folderId = (String) params.get("folderId");
+    public AjaxResult searchFulltext(@RequestBody(required = false) Map<String, Object> params) {
+        if (params == null) {
+            params = java.util.Collections.emptyMap();
+        }
+        // 参数类型不符（数字等）不应 ClassCastException 冒泡成 500
+        String keyword = params.get("keyword") != null ? String.valueOf(params.get("keyword")) : null;
+        String archiveCode = params.get("archiveCode") != null ? String.valueOf(params.get("archiveCode")) : null;
+        String folderId = params.get("folderId") != null ? String.valueOf(params.get("folderId")) : null;
         int pageNum = parseIntParam(params.get("pageNum"), 1);
         int pageSize = parseIntParam(params.get("pageSize"), 10);
         Map<String, String> filters = new java.util.HashMap<>();

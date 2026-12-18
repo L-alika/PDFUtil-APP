@@ -141,7 +141,7 @@ public class FileUtils
      */
     public static boolean isValidFilename(String filename)
     {
-        return filename.matches(FILENAME_PATTERN);
+        return filename != null && filename.matches(FILENAME_PATTERN);
     }
 
     /**
@@ -179,7 +179,12 @@ public class FileUtils
     {
         final String agent = request.getHeader("USER-AGENT");
         String filename = fileName;
-        if (agent.contains("MSIE"))
+        if (agent == null)
+        {
+            // 无 User-Agent 的客户端（curl/脚本）不应 NPE，按通用编码处理
+            filename = URLEncoder.encode(filename, "utf-8");
+        }
+        else if (agent.contains("MSIE"))
         {
             // IE浏览器
             filename = URLEncoder.encode(filename, "utf-8");
@@ -246,6 +251,11 @@ public class FileUtils
     public static String getFileExtendName(byte[] photoByte)
     {
         String strFileExtendName = "jpg";
+        if (photoByte == null || photoByte.length < 10)
+        {
+            // 损坏/过短的图片数据直接按默认后缀处理，避免数组越界中断导入
+            return strFileExtendName;
+        }
         if ((photoByte[0] == 71) && (photoByte[1] == 73) && (photoByte[2] == 70) && (photoByte[3] == 56)
                 && ((photoByte[4] == 55) || (photoByte[4] == 57)) && (photoByte[5] == 97))
         {

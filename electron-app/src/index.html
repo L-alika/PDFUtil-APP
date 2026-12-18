@@ -1489,7 +1489,7 @@ function renderQc() {
                 let levelClass = 'text-slate-400';
                 let levelText = '';
 
-                const message = log.message || log || '';
+                const message = String(log.message || log || '');
                 const escapedMessage = message
                     .replace(/&/g, '&amp;')
                     .replace(/</g, '&lt;')
@@ -1497,7 +1497,7 @@ function renderQc() {
                     .replace(/"/g, '&quot;')
                     .replace(/'/g, '&#039;');
 
-                return `<div class="log-entry"><span class="text-slate-600">[${time}]</span><span>${escapedMessage}</span></div>`;
+                return `<div class="log-entry"><span class="text-slate-600">[${qcEsc(time)}]</span><span>${escapedMessage}</span></div>`;
             }).join('');
 
             logContent.innerHTML = html;
@@ -2170,8 +2170,8 @@ function renderQc() {
                     <div class="flex items-start gap-3">
                         <span class="material-symbols-outlined text-slate-500 mt-0.5">${getFileIcon(file.name)}</span>
                         <div class="min-w-0 flex-1">
-                            <p class="text-sm font-medium text-slate-800 truncate" title="${file.name}">${file.name}</p>
-                            <p class="text-xs text-slate-400 truncate mt-0.5" title="${file.path || ''}">${file.path || '本次上传文件'}</p>
+                            <p class="text-sm font-medium text-slate-800 truncate" title="${qcEsc(file.name)}">${qcEsc(file.name)}</p>
+                            <p class="text-xs text-slate-400 truncate mt-0.5" title="${qcEsc(file.path || '')}">${qcEsc(file.path || '本次上传文件')}</p>
                         </div>
                     </div>
                 </button>
@@ -3315,8 +3315,8 @@ function renderQc() {
                             <span class="material-symbols-outlined text-slate-500">${getFileIcon(file.name)}</span>
                         </div>
                         <div class="flex-1 min-w-0">
-                            <p class="text-sm font-medium text-slate-900 truncate" title="${file.name}">${file.name}</p>
-                            <p class="text-xs text-slate-400 truncate mt-0.5" title="${file.path || ''}">${file.path || file.name}</p>
+                            <p class="text-sm font-medium text-slate-900 truncate" title="${qcEsc(file.name)}">${qcEsc(file.name)}</p>
+                            <p class="text-xs text-slate-400 truncate mt-0.5" title="${qcEsc(file.path || '')}">${qcEsc(file.path || file.name)}</p>
                             <div class="flex items-center gap-3 mt-0.5">
                                 <p class="text-xs text-slate-500">${formatFileSize(file.size)}</p>
                                 <span class="text-xs font-medium ${getStatusTextColor(file.status)}">${statusText}</span>
@@ -4628,9 +4628,9 @@ function renderQc() {
             if (copyInputDir && copyOutputDir && prefix && count > 0) {
                 copyPreview.classList.remove('hidden');
                 copyPreviewContent.innerHTML = `
-                    <p>• 输入目录: ${copyInputDir}</p>
-                    <p>• 输出目录: ${copyOutputDir}</p>
-                    <p>• 文件名格式: ${prefix}001.jpg ~ ${prefix}${String(count).padStart(3, '0')}.jpg</p>
+                    <p>• 输入目录: ${qcEsc(copyInputDir)}</p>
+                    <p>• 输出目录: ${qcEsc(copyOutputDir)}</p>
+                    <p>• 文件名格式: ${qcEsc(prefix)}001.jpg ~ ${qcEsc(prefix)}${String(count).padStart(3, '0')}.jpg</p>
                     <p>• 每个源文件复制 ${count} 份</p>
                 `;
             } else {
@@ -4786,7 +4786,7 @@ function renderQc() {
                 toast.innerHTML = `
                     <span class="material-symbols-outlined ${styles.iconColor}">${styles.icon}</span>
                     <div class="flex-1">
-                        <p class="text-sm font-medium ${styles.textColor}">${message}</p>
+                        <p class="text-sm font-medium ${styles.textColor}">${qcEsc(message)}</p>
                     </div>
                     <button class="opacity-60 hover:opacity-100 transition-opacity" onclick="Toast.dismiss(this.parentElement)">
                         <span class="material-symbols-outlined text-sm ${styles.iconColor}">close</span>

@@ -73,6 +73,8 @@ public class HttpUtils
             log.info("sendGet - {}", urlNameString);
             URL realUrl = new URL(urlNameString);
             URLConnection connection = realUrl.openConnection();
+            connection.setConnectTimeout(10000);
+            connection.setReadTimeout(30000);
             connection.setRequestProperty("accept", "*/*");
             connection.setRequestProperty("connection", "Keep-Alive");
             connection.setRequestProperty("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
@@ -148,6 +150,8 @@ public class HttpUtils
             log.info("sendPost - {}", url);
             URL realUrl = new URL(url);
             URLConnection conn = realUrl.openConnection();
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(30000);
             conn.setRequestProperty("accept", "*/*");
             conn.setRequestProperty("connection", "Keep-Alive");
             conn.setRequestProperty("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
@@ -212,13 +216,17 @@ public class HttpUtils
     {
         StringBuilder result = new StringBuilder();
         String urlNameString = url + "?" + param;
+        HttpsURLConnection conn = null;
+        BufferedReader br = null;
         try
         {
             log.info("sendSSLPost - {}", urlNameString);
             SSLContext sc = SSLContext.getInstance("SSL");
             sc.init(null, new TrustManager[] { new TrustAnyTrustManager() }, new java.security.SecureRandom());
             URL console = new URL(urlNameString);
-            HttpsURLConnection conn = (HttpsURLConnection) console.openConnection();
+            conn = (HttpsURLConnection) console.openConnection();
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(30000);
             conn.setRequestProperty("accept", "*/*");
             conn.setRequestProperty("connection", "Keep-Alive");
             conn.setRequestProperty("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
@@ -231,7 +239,7 @@ public class HttpUtils
             conn.setHostnameVerifier(new TrustAnyHostnameVerifier());
             conn.connect();
             InputStream is = conn.getInputStream();
-            BufferedReader br = new BufferedReader(new InputStreamReader(is));
+            br = new BufferedReader(new InputStreamReader(is));
             String ret = "";
             while ((ret = br.readLine()) != null)
             {
@@ -241,8 +249,6 @@ public class HttpUtils
                 }
             }
             log.info("recv - {}", result);
-            conn.disconnect();
-            br.close();
         }
         catch (ConnectException e)
         {
@@ -259,6 +265,18 @@ public class HttpUtils
         catch (Exception e)
         {
             log.error("调用HttpsUtil.sendSSLPost Exception, url=" + url + ",param=" + param, e);
+        }
+        finally
+        {
+            // 异常路径也要关流/断开连接，避免连接泄漏
+            if (br != null)
+            {
+                try { br.close(); } catch (IOException ignored) { }
+            }
+            if (conn != null)
+            {
+                conn.disconnect();
+            }
         }
         return result.toString();
     }

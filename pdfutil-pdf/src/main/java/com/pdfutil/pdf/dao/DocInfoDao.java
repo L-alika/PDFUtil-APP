@@ -1,6 +1,7 @@
 package com.pdfutil.pdf.dao;
 
 import com.alibaba.fastjson.JSON;
+import com.pdfutil.pdf.utils.AtomicFileWriter;
 import com.pdfutil.pdf.domain.DocInfo;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -52,7 +53,11 @@ public class DocInfoDao {
                 List<DocInfo> list = JSON.parseArray(json, DocInfo.class);
                 if (list != null) {
                     for (DocInfo d : list) {
-                        localCache.put(d.getId(), d);
+                        // 跳过损坏条目（null/无 id）：ConcurrentHashMap 不接受 null 键，
+                        // 一条坏数据不应中断整个缓存加载
+                        if (d != null && d.getId() != null) {
+                            localCache.put(d.getId(), d);
+                        }
                     }
                 }
             }
@@ -65,7 +70,7 @@ public class DocInfoDao {
         if (storageFile == null) return;
         try {
             String json = JSON.toJSONString(new ArrayList<>(localCache.values()), true);
-            Files.writeString(storageFile.toPath(), json, StandardCharsets.UTF_8);
+            AtomicFileWriter.writeString(storageFile.toPath(), json);
         } catch (Exception e) {
             log.error("持久化本地文档记录失败: {}", e.getMessage());
         }
@@ -131,19 +136,26 @@ public class DocInfoDao {
         return localCache.get(id);
     }
 
+    /** 转义 LIKE 通配符，用户输入的 %/_ 应按字面量匹配而非通配全库。 */
+    private static String escapeLike(String value) {
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+    }
+
     public List<DocInfo> findList(String keyword, String archiveCode, String status, String deptId, String folderId, int page, int pageSize) {
+        // pageSize<=0 时 SQL LIMIT 报错后本地降级 limit(负数) 会抛异常；统一钳制
+        pageSize = Math.max(1, Math.min(pageSize, 1000));
         if (jdbcTemplate != null) {
             try {
                 StringBuilder sql = new StringBuilder("SELECT * FROM doc_info WHERE 1=1 ");
                 List<Object> params = new ArrayList<>();
 
                 if (keyword != null && !keyword.trim().isEmpty()) {
-                    sql.append("AND file_name ILIKE ? ");
-                    params.add("%" + keyword.trim() + "%");
+                    sql.append("AND file_name ILIKE ? ESCAPE '\\' ");
+                    params.add("%" + escapeLike(keyword.trim()) + "%");
                 }
                 if (archiveCode != null && !archiveCode.trim().isEmpty()) {
-                    sql.append("AND archive_code ILIKE ? ");
-                    params.add("%" + archiveCode.trim() + "%");
+                    sql.append("AND archive_code ILIKE ? ESCAPE '\\' ");
+                    params.add("%" + escapeLike(archiveCode.trim()) + "%");
                 }
                 if (status != null && !status.trim().isEmpty()) {
                     sql.append("AND status = ? ");
@@ -160,7 +172,7 @@ public class DocInfoDao {
 
                 sql.append("ORDER BY create_time DESC LIMIT ? OFFSET ?");
                 params.add(pageSize);
-                params.add((Math.max(1, page) - 1) * pageSize);
+                params.add((long) (Math.max(1, page) - 1) * pageSize);
 
                 return jdbcTemplate.query(sql.toString(), new BeanPropertyRowMapper<>(DocInfo.class), params.toArray());
             } catch (Exception ignored) {
@@ -189,12 +201,12 @@ public class DocInfoDao {
                 List<Object> params = new ArrayList<>();
 
                 if (keyword != null && !keyword.trim().isEmpty()) {
-                    sql.append("AND file_name ILIKE ? ");
-                    params.add("%" + keyword.trim() + "%");
+                    sql.append("AND file_name ILIKE ? ESCAPE '\\' ");
+                    params.add("%" + escapeLike(keyword.trim()) + "%");
                 }
                 if (archiveCode != null && !archiveCode.trim().isEmpty()) {
-                    sql.append("AND archive_code ILIKE ? ");
-                    params.add("%" + archiveCode.trim() + "%");
+                    sql.append("AND archive_code ILIKE ? ESCAPE '\\' ");
+                    params.add("%" + escapeLike(archiveCode.trim()) + "%");
                 }
                 if (status != null && !status.trim().isEmpty()) {
                     sql.append("AND status = ? ");

@@ -38,7 +38,7 @@ const Toast = {
         toast.innerHTML = `
             <span class="material-symbols-outlined ${styles.iconColor}">${styles.icon}</span>
             <div class="flex-1">
-                <p class="text-sm font-medium ${styles.textColor}">${message}</p>
+                <p class="text-sm font-medium ${styles.textColor}">${escapeHtml(message)}</p>
             </div>
             <button class="opacity-60 hover:opacity-100 transition-opacity" onclick="Toast.dismiss(this.parentElement)">
                 <span class="material-symbols-outlined text-sm ${styles.iconColor}">close</span>
@@ -116,6 +116,12 @@ const Toast = {
     warning(message, duration) { return this.show(message, 'warning', duration); },
     info(message, duration) { return this.show(message, 'info', duration); }
 };
+
+// 文件名/记录字段来自文件系统与后端，拼 innerHTML 前必须转义
+function escapeHtml(v) {
+    return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#039;');
+}
 
 // 文件列表
 let filesToConvert = [];
@@ -226,7 +232,7 @@ function renderFilesList() {
 
     filesList.innerHTML = filesToConvert.map(item => `
         <tr data-id="${item.id}">
-            <td title="${item.name}">${truncateText(item.name, 30)}</td>
+            <td title="${escapeHtml(item.name)}">${escapeHtml(truncateText(item.name, 30))}</td>
             <td>${formatFileSize(item.size)}</td>
             <td><span class="status-badge status-${item.status}">${getStatusText(item.status)}</span></td>
             <td>
@@ -472,7 +478,7 @@ function renderRecords(records) {
 
     recordsList.innerHTML = records.map(record => `
         <tr>
-            <td title="${record.fileName}">${truncateText(record.fileName || '-', 30)}</td>
+            <td title="${escapeHtml(record.fileName || '')}">${escapeHtml(truncateText(record.fileName || '-', 30))}</td>
             <td>${formatDateTime(record.createTime)}</td>
             <td>${record.duration ? record.duration + 'ms' : '-'}</td>
             <td>
