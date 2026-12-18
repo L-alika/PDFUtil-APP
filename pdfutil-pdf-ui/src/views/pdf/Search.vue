@@ -275,9 +275,13 @@ const clearSearch = () => {
   docStore.activeHighlightKeyword = ''
 }
 
+let searchSeq = 0
 const handleSearch = async () => {
+  const seq = ++searchSeq
   const kw = searchQuery.value.trim()
-  if (!kw) {
+  const hasFilterInput = !!(filterArchiveCode.value.trim() || filterRetention.value || filterSecurity.value
+    || filterDateFrom.value || filterDateTo.value)
+  if (!kw && !hasFilterInput) {
     clearSearch()
     return
   }
@@ -338,10 +342,11 @@ const handleSearch = async () => {
       pageNum: 1,
       pageSize: 50
     })
+    if (seq !== searchSeq) return // 旧请求不覆盖新结果
     if (res && res.data && res.data.items && res.data.items.length > 0) {
       res.data.items.forEach(item => {
         const doc = docStore.documents.find(d => d.id === item.docId)
-        if (doc && !hits.some(h => h.doc.id === doc.id && h.pageIdx === (item.pageNum - 1))) {
+        if (doc && allowedFolderIds.includes(doc.folderId) && !hits.some(h => h.doc.id === doc.id && h.pageIdx === (item.pageNum - 1))) {
           hits.push({
             doc,
             pageIdx: Math.max(0, (item.pageNum || 1) - 1),
@@ -405,7 +410,7 @@ const highlightKeywordHtml = (text, keyword) => {
   if (!text) return ''
   if (!keyword || !keyword.trim()) return escapeHtml(text)
   const kw = keyword.trim()
-  const cleanKw = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const cleanKw = escapeHtml(kw).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const escaped = escapeHtml(text)
   const regex = new RegExp(`(${cleanKw})`, 'gi')
   return escaped.replace(regex, '<mark class="ocr-mark">$1</mark>')

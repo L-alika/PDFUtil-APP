@@ -8,6 +8,8 @@ import com.pdfutil.pdf.metadata.MetadataService;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.cjk.CJKAnalyzer;
+import org.apache.lucene.analysis.miscellaneous.PerFieldAnalyzerWrapper;
+import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
@@ -23,6 +25,7 @@ import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
+import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.PhraseQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
@@ -52,6 +55,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -86,13 +90,17 @@ public class LocalFulltextIndexService {
     @Autowired(required = false)
     private MetadataService metadataService;
 
-    private final Analyzer analyzer = new CJKAnalyzer();
+    // content 等字段 CJK 二元分词；uni 字段标准分词（汉字逐字），补单字查询召回
+    private final Analyzer analyzer = new PerFieldAnalyzerWrapper(new CJKAnalyzer(),
+            Collections.singletonMap("uni", new StandardAnalyzer()));
+    /** 重建期间的增量变更排队，重建完成后重放，避免重复页/已删文档被重建复活。value=true 表示删除。 */
+    private final Map<String, Boolean> pendingDuringRebuild = new ConcurrentHashMap<>();
     private final Object lock = new Object();
     private Directory directory;
     private IndexWriter writer;
     private volatile boolean available;
     private final AtomicBoolean rebuilding = new AtomicBoolean(false);
-    private volatile Map<String, Object> rebuildProgress = new LinkedHashMap<>();
+    private volatile Map<String, Object> rebuildProgress = new ConcurrentHashMap<>();
 
     @PostConstruct
     public void init() {
@@ -150,6 +158,7 @@ public class LocalFulltextIndexService {
     /** 索引单个文档（先删旧页再写，幂等）。失败只记日志，不阻断主流程。 */
     public void indexDocument(String docId) {
         if (docId == null) return;
+        if (rebuilding.get()) { pendingDuringRebuild.put(docId, false); return; }
         try {
             DocInfo doc = docInfoDao.findById(docId);
             if (doc == null) {
@@ -168,11 +177,41 @@ public class LocalFulltextIndexService {
             }
         } catch (Exception e) {
             log.warn("全文索引更新失败 docId={}: {}", docId, e.getMessage());
+            synchronized (lock) { closeLocked(); available = false; }
+        }
+    }
+
+    /** 批量索引，单次 commit（元数据批量著录避免逐文档 fsync）。 */
+    public void indexDocuments(java.util.Collection<String> docIds) {
+        if (docIds == null || docIds.isEmpty()) return;
+        if (rebuilding.get()) {
+            for (String id : docIds) if (id != null) pendingDuringRebuild.put(id, false);
+            return;
+        }
+        try {
+            synchronized (lock) {
+                ensureOpenLocked();
+                for (String docId : docIds) {
+                    if (docId == null) continue;
+                    DocInfo doc = docInfoDao.findById(docId);
+                    writer.deleteDocuments(new Term("docId", docId));
+                    if (doc != null) {
+                        for (Document d : buildDocuments(doc, docPageDao.findByDocId(docId), metadataValues(docId))) {
+                            writer.addDocument(d);
+                        }
+                    }
+                }
+                writer.commit();
+            }
+        } catch (Exception e) {
+            log.warn("全文索引批量更新失败: {}", e.getMessage());
+            synchronized (lock) { closeLocked(); available = false; }
         }
     }
 
     public void deleteDocument(String docId) {
         if (docId == null) return;
+        if (rebuilding.get()) { pendingDuringRebuild.put(docId, true); return; }
         try {
             synchronized (lock) {
                 ensureOpenLocked();
@@ -181,6 +220,7 @@ public class LocalFulltextIndexService {
             }
         } catch (Exception e) {
             log.warn("全文索引删除失败 docId={}: {}", docId, e.getMessage());
+            synchronized (lock) { closeLocked(); available = false; }
         }
     }
 
@@ -191,7 +231,7 @@ public class LocalFulltextIndexService {
             r.put("alreadyRunning", true);
             return r;
         }
-        Map<String, Object> progress = new LinkedHashMap<>();
+        Map<String, Object> progress = new ConcurrentHashMap<>();
         progress.put("status", "RUNNING");
         progress.put("total", 0);
         progress.put("done", 0);
@@ -213,6 +253,7 @@ public class LocalFulltextIndexService {
                         List<DocPage> pages = docPageDao.findByDocId(doc.getId());
                         Map<String, String> values = metadataValues(doc.getId());
                         synchronized (lock) {
+                            writer.deleteDocuments(new Term("docId", doc.getId()));
                             for (Document d : buildDocuments(doc, pages, values)) {
                                 writer.addDocument(d);
                             }
@@ -227,6 +268,30 @@ public class LocalFulltextIndexService {
                 }
                 synchronized (lock) {
                     if (writer != null) writer.commit();
+                }
+                // 重放重建期间排队的增量变更（此时 rebuilding 仍为 true 需直接执行）
+                Map<String, Boolean> pending = new HashMap<>(pendingDuringRebuild);
+                pendingDuringRebuild.clear();
+                for (Map.Entry<String, Boolean> e : pending.entrySet()) {
+                    if (Boolean.TRUE.equals(e.getValue())) {
+                        synchronized (lock) {
+                            ensureOpenLocked();
+                            writer.deleteDocuments(new Term("docId", e.getKey()));
+                            writer.commit();
+                        }
+                    } else {
+                        DocInfo doc = docInfoDao.findById(e.getKey());
+                        synchronized (lock) {
+                            ensureOpenLocked();
+                            writer.deleteDocuments(new Term("docId", e.getKey()));
+                            if (doc != null) {
+                                for (Document d : buildDocuments(doc, docPageDao.findByDocId(e.getKey()), metadataValues(e.getKey()))) {
+                                    writer.addDocument(d);
+                                }
+                            }
+                            writer.commit();
+                        }
+                    }
                 }
                 progress.put("status", "DONE");
             } catch (Exception e) {
@@ -297,6 +362,8 @@ public class LocalFulltextIndexService {
             d.add(new StringField("docDate", nullToEmpty(values.get("docDate")), Field.Store.YES));
             d.add(new TextField("meta", metaText.toString(), Field.Store.NO));
             d.add(new TextField("content", page != null ? nullToEmpty(page.getTextContent()) : "", Field.Store.YES));
+            d.add(new TextField("uni", nullToEmpty(title) + " " + nullToEmpty(doc.getFileName()) + " "
+                    + metaText + " " + (page != null ? nullToEmpty(page.getTextContent()) : ""), Field.Store.NO));
             out.add(d);
         }
         return out;
@@ -319,14 +386,22 @@ public class LocalFulltextIndexService {
         if (!hasKeyword && !hasFilter) {
             return result;
         }
+        if (rebuilding.get()) {
+            // 重建中索引不完整，抛错让上层降级正文扫描，避免静默返回部分结果
+            throw new IOException("全文索引重建中");
+        }
+        pageNum = Math.min(Math.max(pageNum, 1), 100000);
+        pageSize = Math.min(Math.max(pageSize, 1), 200);
         Query query = buildQuery(keyword, filters);
-        int fetch = Math.max(pageNum, 1) * Math.max(pageSize, 1) * 20;
-        fetch = Math.min(Math.max(fetch, 200), 5000);
+        long want = (long) pageNum * pageSize * 20L;
+        int fetch = (int) Math.min(Math.max(want, 200L), 50000L);
         synchronized (lock) {
             ensureOpenLocked();
             try (DirectoryReader reader = DirectoryReader.open(directory)) {
                 IndexSearcher searcher = new IndexSearcher(reader);
                 TopDocs top = searcher.search(query, fetch);
+                result.put("indexedPages", reader.numDocs());
+                if (top.totalHits.value > fetch) result.put("truncated", true);
                 Map<String, Map<String, Object>> byDoc = new LinkedHashMap<>();
                 List<String> terms = highlightTerms(keyword);
                 for (ScoreDoc sd : top.scoreDocs) {
@@ -407,8 +482,9 @@ public class LocalFulltextIndexService {
             String from = trim(filters.get("docDateFrom"));
             String to = trim(filters.get("docDateTo"));
             if (from != null || to != null) {
+                // 下界缺省用 "0000" 排除无日期文档（空字符串项），与降级路径口径一致
                 root.add(org.apache.lucene.search.TermRangeQuery.newStringRange(
-                        "docDate", from, to, true, true), BooleanClause.Occur.MUST);
+                        "docDate", from != null ? from : "0000", to, true, true), BooleanClause.Occur.MUST);
                 anyClause = true;
             }
         }
@@ -425,45 +501,61 @@ public class LocalFulltextIndexService {
         return true;
     }
 
-    /** 关键词：引号内短语；OR 分隔为或组；其余空格分词 AND。逐字段加权。 */
+    /** 关键词：引号内短语只属所在 OR 组；OR 分隔或组；其余空格分词 AND。逐字段加权。 */
     private Query keywordQuery(String keyword) throws IOException {
-        List<String> phrases = new ArrayList<>();
+        // 顺序扫描：短语/词/OR 依次处理，连续 OR、首尾 OR 的空组跳过
+        List<List<Query>> groups = new ArrayList<>();
+        List<Query> current = new ArrayList<>();
+        groups.add(current);
         Matcher m = QUOTED.matcher(keyword);
-        StringBuffer rest = new StringBuffer();
+        int pos = 0;
         while (m.find()) {
-            phrases.add(m.group(1) != null ? m.group(1) : m.group(2));
-            m.appendReplacement(rest, " ");
+            current = addWords(current, keyword.substring(pos, m.start()), groups);
+            String phrase = m.group(1) != null ? m.group(1) : m.group(2);
+            Query pq = fieldPhraseQuery(phrase);
+            if (pq != null) current.add(pq);
+            pos = m.end();
         }
-        m.appendTail(rest);
-        String[] orGroups = rest.toString().split("(?i)\\s+OR\\s+");
+        addWords(current, keyword.substring(pos), groups);
         BooleanQuery.Builder orBuilder = new BooleanQuery.Builder();
-        boolean multiOr = orGroups.length > 1;
-        for (String group : orGroups) {
+        int nonEmpty = 0;
+        for (List<Query> g : groups) if (!g.isEmpty()) nonEmpty++;
+        if (nonEmpty == 0) {
+            // 关键词全是标点/运算符：无可检索词，返回无命中而非全量
+            return new MatchNoDocsQuery();
+        }
+        for (List<Query> g : groups) {
+            if (g.isEmpty()) continue;
             BooleanQuery.Builder andBuilder = new BooleanQuery.Builder();
-            boolean any = false;
-            for (String phrase : phrases) {
-                andBuilder.add(fieldPhraseQuery(phrase), BooleanClause.Occur.MUST);
-                any = true;
-            }
-            for (String word : group.trim().split("\\s+")) {
-                if (word.isEmpty() || "AND".equalsIgnoreCase(word)) continue;
-                andBuilder.add(fieldTermQuery(word), BooleanClause.Occur.MUST);
-                any = true;
-            }
-            if (any) {
-                orBuilder.add(andBuilder.build(),
-                        multiOr ? BooleanClause.Occur.SHOULD : BooleanClause.Occur.MUST);
-            }
+            for (Query q : g) andBuilder.add(q, BooleanClause.Occur.MUST);
+            orBuilder.add(andBuilder.build(),
+                    nonEmpty > 1 ? BooleanClause.Occur.SHOULD : BooleanClause.Occur.MUST);
         }
-        BooleanQuery q = orBuilder.build();
-        if (q.clauses().isEmpty()) {
-            return new MatchAllDocsQuery();
+        return orBuilder.build();
+    }
+
+    private List<Query> addWords(List<Query> current, String text, List<List<Query>> groups) throws IOException {
+        for (String word : text.trim().split("\\s+")) {
+            if (word.isEmpty() || "AND".equalsIgnoreCase(word)) continue;
+            if ("OR".equalsIgnoreCase(word)) {
+                List<Query> next = new ArrayList<>();
+                groups.add(next);
+                current = next;
+                continue;
+            }
+            Query q = fieldTermQuery(word);
+            if (q != null) current.add(q);
         }
-        return q;
+        return current;
     }
 
     private Query fieldTermQuery(String word) throws IOException {
+        // 单个汉字走 uni 逐字字段（二元分词索引里没有单字项）
+        if (word.length() == 1 && word.charAt(0) >= 0x4E00 && word.charAt(0) <= 0x9FFF) {
+            return new TermQuery(new Term("uni", word));
+        }
         List<String> toks = tokenize(word);
+        if (toks.isEmpty()) return null;
         BooleanQuery.Builder b = new BooleanQuery.Builder();
         String[] fields = {"content", "title", "fileName", "meta", "archiveCodeText"};
         float[] boosts = {1.0f, 3.0f, 2.0f, 2.0f, 2.0f};
@@ -472,16 +564,15 @@ public class LocalFulltextIndexService {
             for (String tok : toks) {
                 fb.add(new TermQuery(new Term(fields[i], tok)), BooleanClause.Occur.MUST);
             }
-            if (!toks.isEmpty()) {
-                b.add(new org.apache.lucene.search.BoostQuery(fb.build(), boosts[i]),
-                        BooleanClause.Occur.SHOULD);
-            }
+            b.add(new org.apache.lucene.search.BoostQuery(fb.build(), boosts[i]),
+                    BooleanClause.Occur.SHOULD);
         }
         return b.build();
     }
 
     private Query fieldPhraseQuery(String phrase) throws IOException {
         List<String> toks = tokenize(phrase);
+        if (toks.isEmpty()) return null;
         BooleanQuery.Builder b = new BooleanQuery.Builder();
         for (String field : new String[]{"content", "title", "meta"}) {
             PhraseQuery.Builder pb = new PhraseQuery.Builder();
@@ -489,9 +580,7 @@ public class LocalFulltextIndexService {
             for (String tok : toks) {
                 pb.add(new Term(field, tok));
             }
-            if (!toks.isEmpty()) {
-                b.add(pb.build(), BooleanClause.Occur.SHOULD);
-            }
+            b.add(pb.build(), BooleanClause.Occur.SHOULD);
         }
         return b.build();
     }
@@ -525,7 +614,7 @@ public class LocalFulltextIndexService {
         return list;
     }
 
-    /** 片段高亮：先 HTML 转义再包 <em>，防正文 XSS。 */
+    /** 片段高亮：按原文扫描命中段逐段转义后包 <em>，防 XSS 且不嵌套/不损坏标签。 */
     static String snippetHtml(String content, List<String> terms) {
         if (content == null || content.isEmpty()) return "";
         String lower = content.toLowerCase();
@@ -547,12 +636,30 @@ public class LocalFulltextIndexService {
             end = Math.min(content.length(), idx + hit.length() + 80);
         }
         String slice = content.substring(start, end);
-        String escaped = escapeHtml(slice);
-        for (String t : terms) {
-            escaped = Pattern.compile(Pattern.quote(escapeHtml(t)), Pattern.CASE_INSENSITIVE)
-                    .matcher(escaped).replaceAll("<em>$0</em>");
+        String sliceLower = slice.toLowerCase();
+        StringBuilder out = new StringBuilder();
+        int pos = 0;
+        while (pos < slice.length()) {
+            int bestIdx = -1;
+            String best = null;
+            for (String t : terms) {
+                if (t.isEmpty()) continue;
+                int i = sliceLower.indexOf(t.toLowerCase(), pos);
+                if (i >= 0 && (bestIdx < 0 || i < bestIdx
+                        || (i == bestIdx && t.length() > best.length()))) {
+                    bestIdx = i;
+                    best = t;
+                }
+            }
+            if (bestIdx < 0) {
+                out.append(escapeHtml(slice.substring(pos)));
+                break;
+            }
+            out.append(escapeHtml(slice.substring(pos, bestIdx)));
+            out.append("<em>").append(escapeHtml(slice.substring(bestIdx, bestIdx + best.length()))).append("</em>");
+            pos = bestIdx + best.length();
         }
-        return (start > 0 ? "..." : "") + escaped + (end < content.length() ? "..." : "");
+        return (start > 0 ? "..." : "") + out + (end < content.length() ? "..." : "");
     }
 
     public static String escapeHtml(String s) {

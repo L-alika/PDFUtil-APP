@@ -1670,7 +1670,9 @@ function renderQc() {
                 (part === '<em>' || part === '</em>') ? part : qcEsc(part)).join('');
         }
 
+        let ftSearchSeq = 0;
         async function runFulltextSearch() {
+            const seq = ++ftSearchSeq;
             const kw = document.getElementById('ftKeyword').value.trim();
             const ac = document.getElementById('ftArchiveCode').value.trim();
             const el = document.getElementById('ftResult');
@@ -1681,6 +1683,7 @@ function renderQc() {
                 const res = await fetch(API_BASE + '/api/server/doc/search', { method: 'POST', headers,
                     body: JSON.stringify({ keyword: kw, archiveCode: ac || undefined, pageNum: 1, pageSize: 50 }) });
                 const json = await res.json();
+                if (seq !== ftSearchSeq) return;
                 if (json.code !== 200) throw new Error(json.msg || '检索失败');
                 const d = json.data || {};
                 const items = d.items || [];

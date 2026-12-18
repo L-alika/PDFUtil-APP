@@ -417,6 +417,8 @@ public class DocManagementService {
 
     public Map<String, Object> searchFulltext(String keyword, String archiveCode, String folderId,
                                               Map<String, String> filters, int pageNum, int pageSize) {
+        pageNum = Math.min(Math.max(pageNum, 1), 100000);
+        pageSize = Math.min(Math.max(pageSize, 1), 200);
         Map<String, String> f = new HashMap<>();
         if (filters != null) f.putAll(filters);
         if (archiveCode != null) f.put("archiveCode", archiveCode);
@@ -450,12 +452,16 @@ public class DocManagementService {
             } catch (Exception e) {
                 log.debug("ES 检索异常，使用本地检索降级: {}", e.getMessage());
             }
-        } else if (localFulltextIndexService != null && localFulltextIndexService.isAvailable()) {
+        }
+        // ES 未配置/异常/无结果时同样走本地索引（配置错误不静默降级为不完整扫描）
+        if (localFulltextIndexService != null && localFulltextIndexService.isAvailable()) {
             try {
                 Map<String, Object> local = localFulltextIndexService.search(keyword, f, pageNum, pageSize);
-                // 索引为空（存量文档未建索引）时降级本地正文扫描，避免搜不到
+                // 索引有内容时结果权威（含合法 0 命中、纯过滤查询）；
+                // 索引为空（存量未建）才降级正文扫描
+                Object indexed = local.get("indexedPages");
                 if (((Number) local.get("total")).intValue() > 0
-                        || (keyword == null || keyword.trim().isEmpty())) {
+                        || (indexed instanceof Number && ((Number) indexed).intValue() > 0)) {
                     return local;
                 }
             } catch (Exception e) {
@@ -469,7 +475,9 @@ public class DocManagementService {
         fallbackResult.put("total", 0);
         fallbackResult.put("items", hitList);
 
-        if ((keyword == null || keyword.trim().isEmpty()) && (archiveCode == null || archiveCode.trim().isEmpty())) {
+        boolean hasFilter = f.values().stream().anyMatch(v -> v != null && !v.trim().isEmpty());
+        if ((keyword == null || keyword.trim().isEmpty())
+                && (archiveCode == null || archiveCode.trim().isEmpty()) && !hasFilter) {
             return fallbackResult;
         }
 
@@ -499,8 +507,8 @@ public class DocManagementService {
                 if (!matchFilter(mv.get("retention"), f.get("retention"))) continue;
                 if (!matchFilter(mv.get("securityLevel"), f.get("securityLevel"))) continue;
                 String dd = mv.get("docDate");
-                if (f.get("docDateFrom") != null && (dd == null || dd.compareTo(f.get("docDateFrom")) < 0)) continue;
-                if (f.get("docDateTo") != null && (dd == null || dd.compareTo(f.get("docDateTo")) > 0)) continue;
+                if (f.get("docDateFrom") != null && (dd == null || dd.isEmpty() || dd.compareTo(f.get("docDateFrom")) < 0)) continue;
+                if (f.get("docDateTo") != null && (dd == null || dd.isEmpty() || dd.compareTo(f.get("docDateTo")) > 0)) continue;
             }
 
             DocFolder folder = doc.getFolderId() != null ? docFolderDao.findById(doc.getFolderId()) : null;
@@ -538,7 +546,7 @@ public class DocManagementService {
         int total = hitList.size();
         fallbackResult.put("total", total);
 
-        int fromIndex = (Math.max(1, pageNum) - 1) * pageSize;
+        int fromIndex = (int) Math.min((long) (pageNum - 1) * pageSize, Integer.MAX_VALUE);
         if (fromIndex >= total) {
             fallbackResult.put("items", Collections.emptyList());
         } else {

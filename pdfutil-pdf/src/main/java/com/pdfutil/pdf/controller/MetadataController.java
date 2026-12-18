@@ -36,7 +36,7 @@ public class MetadataController extends BaseController {
         if (docIds == null || docIds.isEmpty() || docIds.size() > 200) {
             localFulltextIndexService.rebuildAll();
         } else {
-            for (String id : docIds) localFulltextIndexService.indexDocument(id);
+            localFulltextIndexService.indexDocuments(docIds);
         }
     }
 

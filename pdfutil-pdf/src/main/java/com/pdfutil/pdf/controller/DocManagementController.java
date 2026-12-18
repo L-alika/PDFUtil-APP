@@ -347,8 +347,8 @@ public class DocManagementController extends BaseController {
         String keyword = (String) params.get("keyword");
         String archiveCode = (String) params.get("archiveCode");
         String folderId = (String) params.get("folderId");
-        int pageNum = params.containsKey("pageNum") ? ((Number) params.get("pageNum")).intValue() : 1;
-        int pageSize = params.containsKey("pageSize") ? ((Number) params.get("pageSize")).intValue() : 10;
+        int pageNum = parseIntParam(params.get("pageNum"), 1);
+        int pageSize = parseIntParam(params.get("pageSize"), 10);
         Map<String, String> filters = new java.util.HashMap<>();
         for (String key : new String[]{"retention", "securityLevel", "docDateFrom", "docDateTo"}) {
             Object v = params.get(key);
@@ -357,6 +357,14 @@ public class DocManagementController extends BaseController {
 
         Map<String, Object> searchResult = docManagementService.searchFulltext(keyword, archiveCode, folderId, filters, pageNum, pageSize);
         return AjaxResult.success(searchResult);
+    }
+
+    private int parseIntParam(Object v, int def) {
+        if (v instanceof Number) return ((Number) v).intValue();
+        if (v != null) {
+            try { return Integer.parseInt(String.valueOf(v).trim()); } catch (NumberFormatException ignored) {}
+        }
+        return def;
     }
 
     /** 全量重建本地全文索引（存量文档一键建索引，异步，进度可查） */

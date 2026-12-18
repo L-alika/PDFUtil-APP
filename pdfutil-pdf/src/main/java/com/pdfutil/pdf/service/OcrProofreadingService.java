@@ -364,6 +364,7 @@ public class OcrProofreadingService {
             data.put("updatedAt", LocalDateTime.now().toString());
             writeAtomically(sidecar, MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(data));
             syncSidecarToStorage(resolved.bucket, resolved.objectName, sidecar);
+            syncPagesAndIndex(docId, data);
             return data;
         } finally {
             deleteQuietly(tempDir);
@@ -691,6 +692,7 @@ public class OcrProofreadingService {
             created.setTags(source.getTags());
             created.setCreateBy(source.getCreateBy());
             docInfoDao.insert(created);
+            syncPagesAndIndex(newDocId, data);
             log.info("OCR 校对重建新文件 docId={} newDocId={} out={}", docId, newDocId, out.getName());
             return new RebuildResult(out, newDocId, displayName);
         } finally {
