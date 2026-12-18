@@ -82,8 +82,9 @@ public class PdfUtilApplication {
                               env.getProperty("pdf.adaptive-dpi", Boolean.class, true));
         int extractDpi = env.getProperty("pdfutil.pdf.extractDpi", Integer.class, 
                          env.getProperty("pdf.extract-dpi", Integer.class, 200));
-        float imageForceDpi = env.getProperty("pdfutil.pdf.imageForceDpi", Float.class, 
-                              env.getProperty("pdf.image-force-dpi", Float.class, 200.0f));
+        // 0/auto/未配置 = 自动检测图片DPI；显式合法值 72-600 才强制
+        String imageForceDpi = env.getProperty("pdfutil.pdf.imageForceDpi",
+                              env.getProperty("pdf.image-force-dpi", "0"));
 
         // 设置系统属性
         System.setProperty("ocr.type", ocrType);
@@ -100,7 +101,13 @@ public class PdfUtilApplication {
         // 设置DPI系统属性
         System.setProperty("pdf.adaptive.dpi", String.valueOf(adaptiveDpi));
         System.setProperty("pdf.extract.dpi", String.valueOf(extractDpi));
-        System.setProperty("image.force.dpi", String.valueOf(imageForceDpi));
+        if (imageForceDpi != null && !imageForceDpi.trim().isEmpty()
+                && !"auto".equalsIgnoreCase(imageForceDpi.trim())
+                && !"0".equals(imageForceDpi.trim())) {
+            System.setProperty("image.force.dpi", imageForceDpi.trim());
+        } else {
+            System.clearProperty("image.force.dpi");
+        }
 
         // 设置OCR引擎类型标志（确保与线程池配置一致）
         if ("rapid".equalsIgnoreCase(ocrType)) {
@@ -148,7 +155,7 @@ public class PdfUtilApplication {
         System.out.println("最大并发      : " + localOcrMaxConcurrent);
         System.out.println("自适应DPI     : " + (adaptiveDpi ? "启用" : "禁用"));
         System.out.println("PDF提取DPI    : " + extractDpi + " DPI");
-        System.out.println("强制图片DPI   : " + imageForceDpi + " DPI");
+        System.out.println("强制图片DPI   : " + (System.getProperty("image.force.dpi") == null ? "自动检测" : imageForceDpi + " DPI"));
         System.out.println("==============================================");
         System.out.println();
     }

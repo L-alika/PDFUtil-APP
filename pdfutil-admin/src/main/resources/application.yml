@@ -24,7 +24,8 @@ pdfutil:
     # DPI配置 (统一DPI设置)
     adaptiveDpi: false
     extractDpi: 200
-    imageForceDpi: 200
+    # 0/auto = 自动检测图片DPI（元数据优先）；72-600 为强制值，非法值回退自动检测
+    imageForceDpi: ${IMAGE_FORCE_DPI:0}
     # OCR引擎类型: rapid (推荐，高性能), paddle (旧版)
     ocrType: ${OCR_TYPE:rapid}
     # OCR模型版本: v6 (默认，PP-OCRv6 medium), v5, v4(仅rapid引擎)

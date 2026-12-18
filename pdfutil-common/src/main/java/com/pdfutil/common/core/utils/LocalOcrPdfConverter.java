@@ -128,17 +128,7 @@ public class LocalOcrPdfConverter {
      * @return 源DPI
      */
     private static float resolveSourceDpiForImage(String imagePath, int width, int height) {
-        String forcedDpi = System.getProperty("image.force.dpi");
-        if (forcedDpi != null && !forcedDpi.isEmpty()) {
-            try {
-                float dpi = Float.parseFloat(forcedDpi);
-                log.info("使用强制指定的图片DPI: {} (-Dimage.force.dpi={})", dpi, forcedDpi);
-                return dpi;
-            } catch (NumberFormatException e) {
-                log.warn("无效的强制DPI值: {}，将自动检测", forcedDpi);
-            }
-        }
-        return DualLayerPdfConverter.detectImageDpi(imagePath, width, height);
+        return DualLayerPdfConverter.resolveSourceDpi(imagePath, width, height);
     }
 
     /**
