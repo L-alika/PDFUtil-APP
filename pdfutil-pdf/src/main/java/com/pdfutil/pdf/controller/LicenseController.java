@@ -126,6 +126,8 @@ public class LicenseController {
             if (result.isValid() && result.getLicenseInfo() != null) {
                 data.put("macAddress", result.getLicenseInfo().getMacAddress());
                 data.put("expireDate", result.getLicenseInfo().getExpireDateString());
+                data.put("licenseVersion", result.getLicenseInfo().getVersion());
+                data.put("legacy", result.getLicenseInfo().getVersion() < 2);
             } else {
                 // 未授权时返回当前MAC地址
                 data.put("currentMac", LicenseUtils.getPrimaryMacAddress());
@@ -203,6 +205,8 @@ public class LicenseController {
             log.info("生成授权码成功，MAC: {}", macAddress);
             return AjaxResult.success(data);
 
+        } catch (IllegalStateException e) {
+            return AjaxResult.error(e.getMessage());
         } catch (Exception e) {
             log.error("生成授权码失败", e);
             return AjaxResult.error("生成授权码失败: " + e.getMessage());
