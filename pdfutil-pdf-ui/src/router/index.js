@@ -28,6 +28,12 @@ const routes = [
         meta: { title: '文档管理' }
       },
       {
+        path: 'tasks',
+        name: 'BatchTasks',
+        component: () => import('@/views/pdf/BatchTasks.vue'),
+        meta: { title: '批量任务中心' }
+      },
+      {
         path: 'search',
         name: 'Search',
         component: () => import('@/views/pdf/Search.vue'),

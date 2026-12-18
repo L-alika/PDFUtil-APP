@@ -11,6 +11,8 @@ import com.pdfutil.common.enums.BusinessType;
 import com.pdfutil.common.utils.FileNameValidator;
 import com.pdfutil.common.utils.StringUtils;
 import com.pdfutil.pdf.domain.PdfConvertRecord;
+import com.pdfutil.pdf.domain.BatchTask;
+import com.pdfutil.pdf.service.BatchTaskService;
 import com.pdfutil.pdf.service.FileStatsService;
 import com.pdfutil.pdf.service.IPdfConvertRecordService;
 import com.pdfutil.pdf.service.PdfConvertSimpleService;
@@ -66,6 +68,9 @@ public class DesktopApiController extends BaseController {
 
     @Autowired
     private FileStatsService fileStatsService;
+
+    @Autowired
+    private BatchTaskService batchTaskService;
 
     private static final int MAX_FAIL_REASON_LENGTH = 490;
     private static final int ARCHIVE_PREVIEW_DPI = 300;
@@ -674,6 +679,24 @@ public class DesktopApiController extends BaseController {
         currentBatchTaskId = taskId;
         taskCancelFlags.put(taskId, false);
         log.info("开始批量转换任务: taskId={}", taskId);
+
+        // 非合并模式接入批量任务中心：任务持久化，可暂停/续跑/失败重试；
+        // 合并模式仍走下方原有分组流程。记录仍逐文件写入，原轮询逻辑不受影响。
+        if (!isMergeMode) {
+            try {
+                BatchTask batchTask = batchTaskService.createTask(inputDir, finalOutputDir, outputMode,
+                        filenamePrefix, filenameSuffix, sortRule, folderCreateRule, pdfNameSource,
+                        splitType, splitStartPage, splitEndPage);
+                currentBatchTaskId = batchTask.getId();
+                Map<String, Object> taskResult = new HashMap<>();
+                taskResult.put("fileCount", batchTask.getFiles().size());
+                taskResult.put("taskId", batchTask.getId());
+                taskResult.put("message", "已开始处理 " + batchTask.getFiles().size() + " 个文件");
+                return AjaxResult.success(taskResult);
+            } catch (IllegalArgumentException e) {
+                return AjaxResult.error(e.getMessage());
+            }
+        }
 
         taskExecutor.submit(() -> {
             try {
@@ -1993,8 +2016,12 @@ public class DesktopApiController extends BaseController {
             return AjaxResult.error("当前没有正在进行的转换任务");
         }
 
-        // 设置取消标志
-        taskCancelFlags.put(currentBatchTaskId, true);
+        // 任务中心任务走引擎取消（文件边界生效）；合并模式走原取消标志
+        try {
+            batchTaskService.cancelTask(currentBatchTaskId);
+        } catch (IllegalArgumentException notBatchTask) {
+            taskCancelFlags.put(currentBatchTaskId, true);
+        }
         log.info("已设置取消标志: taskId={}", currentBatchTaskId);
 
         Map<String, Object> result = new HashMap<>();

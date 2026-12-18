@@ -144,6 +144,10 @@
             <span class="material-symbols-outlined text-sm">analytics</span>
             统计信息
         </button>
+        <button id="topTabTasks" class="flex-1 px-6 py-3 text-sm font-medium text-slate-500 hover:text-slate-700 border-b-2 border-transparent flex items-center justify-center gap-2">
+            <span class="material-symbols-outlined text-sm">task_alt</span>
+            任务中心
+        </button>
         <button id="topTabArchive" class="flex-1 px-6 py-3 text-sm font-medium text-slate-500 hover:text-slate-700 border-b-2 border-transparent flex items-center justify-center gap-2">
             <span class="material-symbols-outlined text-sm">fact_check</span>
             档案著录
@@ -536,6 +540,29 @@
                             </div>
                         </div>
                     </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 批量任务中心区块 -->
+        <div id="taskCenterSection" class="flex-1 flex flex-col overflow-hidden" style="display: none;">
+            <div class="flex-1 p-6 flex flex-col overflow-hidden">
+                <div class="flex items-center justify-between mb-4">
+                    <div>
+                        <h3 class="text-base font-bold text-slate-900">批量任务中心</h3>
+                        <p class="text-sm text-slate-500">目录批量转换自动建任务；关掉应用重开，未完成任务可继续，已成功文件自动跳过。</p>
+                    </div>
+                    <button id="refreshTasksBtn" class="px-4 py-2 bg-slate-100 hover:bg-slate-200 rounded-lg text-sm font-medium transition-colors flex items-center gap-2">
+                        <span class="material-symbols-outlined text-sm">refresh</span>刷新
+                    </button>
+                </div>
+                <div id="taskList" class="flex-1 overflow-y-auto space-y-3 pr-1"></div>
+                <div id="taskDetail" class="hidden mt-4 bg-surface rounded-xl border border-border overflow-hidden flex-col max-h-72">
+                    <div class="px-4 py-2 border-b border-border bg-slate-50 flex items-center justify-between">
+                        <span id="taskDetailTitle" class="text-sm font-semibold text-slate-700">任务详情</span>
+                        <button id="closeTaskDetailBtn" class="text-slate-500 hover:text-red-500"><span class="material-symbols-outlined text-sm">close</span></button>
+                    </div>
+                    <div id="taskDetailBody" class="overflow-y-auto divide-y divide-border text-sm"></div>
                 </div>
             </div>
         </div>
@@ -945,10 +972,12 @@
         const topTabCopy = document.getElementById('topTabCopy');
         const topTabStats = document.getElementById('topTabStats');
         const topTabArchive = document.getElementById('topTabArchive');
+        const topTabTasks = document.getElementById('topTabTasks');
         const pdfConvertSection = document.getElementById('pdfConvertSection');
         const batchCopySection = document.getElementById('batchCopySection');
         const statsSection = document.getElementById('statsSection');
         const archiveSection = document.getElementById('archiveSection');
+        const taskCenterSection = document.getElementById('taskCenterSection');
         const archiveMetadataPanel = document.getElementById('archiveMetadataPanel');
         const archiveFileList = document.getElementById('archiveFileList');
         const addArchiveFilesBtn = document.getElementById('addArchiveFilesBtn');
@@ -1242,6 +1271,7 @@
             topTabCopy.addEventListener('click', () => switchTopTab('copy'));
             topTabStats.addEventListener('click', () => switchTopTab('stats'));
             topTabArchive.addEventListener('click', () => switchTopTab('archive'));
+            topTabTasks.addEventListener('click', () => switchTopTab('tasks'));
         }
 
         // 切换顶层标签（PDF转换 / 批量复制 / 统计信息 / 档案著录）
@@ -1250,7 +1280,7 @@
             const topTabBar = document.getElementById('topTabBar');
 
             // 重置所有标签样式
-            [topTabPdf, topTabCopy, topTabStats, topTabArchive].forEach(el => {
+            [topTabPdf, topTabCopy, topTabStats, topTabArchive, topTabTasks].forEach(el => {
                 el.classList.remove('text-primary', 'border-primary', 'bg-white');
                 el.classList.add('text-slate-500', 'border-transparent');
             });
@@ -1260,6 +1290,8 @@
             batchCopySection.style.display = 'none';
             statsSection.style.display = 'none';
             archiveSection.style.display = 'none';
+            taskCenterSection.style.display = 'none';
+            stopTaskPolling();
             if (archiveMetadataPanel) archiveMetadataPanel.classList.add('hidden');
 
             if (tab === 'pdf') {
@@ -1282,6 +1314,14 @@
                 if (topTabBar) topTabBar.classList.add('right-0');
                 // 加载统计信息
                 loadStats();
+            } else if (tab === 'tasks') {
+                topTabTasks.classList.add('text-primary', 'border-primary', 'bg-white');
+                topTabTasks.classList.remove('text-slate-500', 'border-transparent');
+                taskCenterSection.style.display = '';
+                if (settingsPanel) settingsPanel.style.display = 'none';
+                if (topTabBar) topTabBar.classList.add('right-0');
+                loadBatchTasks();
+                startTaskPolling();
             } else if (tab === 'archive') {
                 topTabArchive.classList.add('text-primary', 'border-primary', 'bg-white');
                 topTabArchive.classList.remove('text-slate-500', 'border-transparent');
@@ -4247,6 +4287,111 @@
         };
 
         // 兼容旧版 showNotification 函数
+
+        // ==================== 批量任务中心 ====================
+        let taskPollTimer = null;
+        const TASK_STATUS_TEXT = { QUEUED:'排队中', RUNNING:'处理中', PAUSED:'已暂停', COMPLETED:'已完成', COMPLETED_WITH_FAILURES:'完成（有失败）', CANCELLED:'已取消' };
+        const FILE_STATUS_TEXT = { PENDING:'待处理', RUNNING:'处理中', SUCCESS:'成功', FAILED:'失败' };
+
+        function escapeTaskHtml(v) {
+            return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+        }
+
+        async function taskApi(path, method = 'GET') {
+            const headers = {};
+            if (window.electronAPI && window.electronAPI.getLocalToken) {
+                const token = await window.electronAPI.getLocalToken();
+                if (token) headers['X-PDFUtil-Token'] = token;
+            }
+            const response = await fetch(`${API_BASE}/api/pdf/tasks${path}`, { method, headers });
+            const data = await response.json();
+            if (!(data.code === 0 || data.code === 200)) throw new Error(data.msg || '请求失败');
+            return data.data;
+        }
+
+        function startTaskPolling() { stopTaskPolling(); taskPollTimer = setInterval(loadBatchTasks, 2000); }
+        function stopTaskPolling() { if (taskPollTimer) { clearInterval(taskPollTimer); taskPollTimer = null; } }
+
+        async function loadBatchTasks() {
+            const listEl = document.getElementById('taskList');
+            if (!listEl || taskCenterSection.style.display === 'none') return;
+            try {
+                const tasks = await taskApi('');
+                if (!tasks.length) {
+                    listEl.innerHTML = '<div class="bg-surface rounded-xl border border-border p-8 text-center text-slate-400 text-sm">暂无批量任务，在格式转换页选择输入目录开始转换后，这里会出现任务</div>';
+                    return;
+                }
+                listEl.innerHTML = tasks.map(t => {
+                    const btn = (action, label, cls) => `<button data-task-action="${action}" data-task-id="${t.id}" class="px-3 py-1.5 rounded-lg text-xs font-medium ${cls} transition-colors">${label}</button>`;
+                    let actions = btn('detail', '详情', 'bg-slate-100 hover:bg-slate-200 text-slate-700');
+                    if (t.status === 'RUNNING' || t.status === 'QUEUED') actions += btn('pause', '暂停', 'bg-amber-50 hover:bg-amber-100 text-amber-700');
+                    if ((t.status === 'PAUSED' || t.status === 'CANCELLED') && t.pending > 0) actions += btn('resume', '继续', 'bg-green-50 hover:bg-green-100 text-green-700');
+                    if (t.failed > 0 && t.status !== 'RUNNING' && t.status !== 'QUEUED') actions += btn('retry-failed', '重试失败', 'bg-blue-50 hover:bg-blue-100 text-blue-700');
+                    if (t.status === 'RUNNING' || t.status === 'QUEUED' || t.status === 'PAUSED') actions += btn('cancel', '取消', 'bg-red-50 hover:bg-red-100 text-red-600');
+                    if (t.status !== 'RUNNING' && t.status !== 'QUEUED') actions += btn('delete', '删除记录', 'bg-slate-100 hover:bg-red-50 text-slate-500 hover:text-red-500');
+                    return `<div class="bg-surface rounded-xl border border-border p-4">
+                        <div class="flex items-center justify-between gap-3">
+                            <div class="min-w-0">
+                                <div class="text-sm font-semibold text-slate-800 truncate">${escapeTaskHtml(t.name)}</div>
+                                <div class="text-xs text-slate-400 truncate">${escapeTaskHtml(t.inputDir)} → ${escapeTaskHtml(t.outputDir)}</div>
+                            </div>
+                            <span class="text-xs font-medium px-2 py-1 rounded-full bg-slate-100 text-slate-600 whitespace-nowrap">${TASK_STATUS_TEXT[t.status] || t.status}</span>
+                        </div>
+                        <div class="w-full bg-slate-200 rounded-full h-2 mt-3"><div class="bg-primary h-2 rounded-full transition-all duration-300" style="width: ${t.progress}%"></div></div>
+                        <div class="flex items-center justify-between mt-2">
+                            <span class="text-xs text-slate-500">共 ${t.total} · 成功 ${t.success} · 失败 ${t.failed} · 待处理 ${t.pending} · ${t.progress}%</span>
+                            <span class="flex gap-2">${actions}</span>
+                        </div>
+                    </div>`;
+                }).join('');
+                listEl.querySelectorAll('[data-task-action]').forEach(el => {
+                    el.addEventListener('click', () => handleTaskAction(el.dataset.taskAction, el.dataset.taskId));
+                });
+            } catch (e) {
+                listEl.innerHTML = `<div class="bg-surface rounded-xl border border-border p-8 text-center text-red-500 text-sm">加载任务失败：${escapeTaskHtml(e.message)}</div>`;
+            }
+        }
+
+        async function handleTaskAction(action, id) {
+            try {
+                if (action === 'detail') { await showTaskDetail(id); return; }
+                if (action === 'delete') {
+                    if (!confirm('删除这条任务记录？已转换的文件不受影响。')) return;
+                    await taskApi('/' + id, 'DELETE');
+                } else {
+                    await taskApi('/' + id + '/' + action, 'POST');
+                }
+                showNotification('操作成功', 'success');
+                loadBatchTasks();
+            } catch (e) {
+                showNotification(e.message, 'error');
+            }
+        }
+
+        async function showTaskDetail(id) {
+            const t = await taskApi('/' + id);
+            const panel = document.getElementById('taskDetail');
+            document.getElementById('taskDetailTitle').textContent = t.name + '（' + (TASK_STATUS_TEXT[t.status] || t.status) + '）';
+            document.getElementById('taskDetailBody').innerHTML = (t.files || []).map(f => `
+                <div class="px-4 py-2 flex items-start justify-between gap-3">
+                    <div class="min-w-0">
+                        <div class="truncate text-slate-700">${escapeTaskHtml(f.name)}</div>
+                        ${f.error ? `<div class="text-xs text-red-500 break-all">${escapeTaskHtml(f.error)}</div>` : ''}
+                        ${f.outputPath ? `<div class="text-xs text-slate-400 truncate">${escapeTaskHtml(f.outputPath)}</div>` : ''}
+                    </div>
+                    <span class="text-xs whitespace-nowrap ${f.status === 'SUCCESS' ? 'text-green-600' : f.status === 'FAILED' ? 'text-red-500' : 'text-slate-500'}">${FILE_STATUS_TEXT[f.status] || f.status}${f.attempts > 1 ? ' · 第' + f.attempts + '次' : ''}</span>
+                </div>`).join('');
+            panel.classList.remove('hidden');
+            panel.classList.add('flex');
+        }
+
+        document.getElementById('refreshTasksBtn')?.addEventListener('click', loadBatchTasks);
+        document.getElementById('closeTaskDetailBtn')?.addEventListener('click', () => {
+            const panel = document.getElementById('taskDetail');
+            panel.classList.add('hidden');
+            panel.classList.remove('flex');
+        });
+
         function showNotification(message, type = 'info') {
             Toast.show(message, type, 3000);
         }
