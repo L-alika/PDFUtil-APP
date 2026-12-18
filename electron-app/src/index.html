@@ -307,6 +307,10 @@ function renderQc() {
             <span class="material-symbols-outlined text-sm">search</span>
             全文检索
         </button>
+        <button id="topTabWatch" class="flex-1 px-6 py-3 text-sm font-medium text-slate-500 hover:text-slate-700 border-b-2 border-transparent flex items-center justify-center gap-2">
+            <span class="material-symbols-outlined text-sm">visibility</span>
+            文件夹监控
+        </button>
     </div>
 
     <!-- Main Content -->
@@ -1147,6 +1151,18 @@ function renderQc() {
                 <div id="ftResult" class="text-sm text-slate-600"></div>
             </div>
         </div>
+        <!-- 文件夹监控区块 -->
+        <div id="watchSection" class="flex-1 flex flex-col overflow-hidden" style="display: none;">
+            <div class="flex-1 p-6 overflow-auto">
+                <h3 class="text-base font-bold text-slate-900 mb-1">文件夹监控自动转换归档</h3>
+                <p class="text-sm text-slate-500 mb-4">规则状态与最近记录；新建/编辑规则请在 Web 端「文件夹监控」页操作。</p>
+                <div class="flex gap-2 mb-3 items-center">
+                    <button id="watchRefreshBtn" class="px-4 py-2 border border-border rounded-xl text-sm">刷新</button>
+                    <span id="watchMsg" class="text-sm text-slate-500"></span>
+                </div>
+                <div id="watchResult" class="text-sm text-slate-600"></div>
+            </div>
+        </div>
     </main>
 
     <!-- 转换中遮罩层 -->
@@ -1236,6 +1252,8 @@ function renderQc() {
         const topTabToolbox = document.getElementById('topTabToolbox');
         const toolboxSection = document.getElementById('toolboxSection');
         const topTabSearch = document.getElementById('topTabSearch');
+        const topTabWatch = document.getElementById('topTabWatch');
+        const watchSection = document.getElementById('watchSection');
         const searchSection = document.getElementById('searchSection');
         const archiveMetadataPanel = document.getElementById('archiveMetadataPanel');
         const archiveFileList = document.getElementById('archiveFileList');
@@ -1536,6 +1554,8 @@ function renderQc() {
             topTabMeta.addEventListener('click', () => switchTopTab('meta'));
             topTabToolbox.addEventListener('click', () => switchTopTab('toolbox'));
             topTabSearch.addEventListener('click', () => switchTopTab('search'));
+            topTabWatch.addEventListener('click', () => switchTopTab('watch'));
+            document.getElementById('watchRefreshBtn').addEventListener('click', loadWatchOverview);
             document.getElementById('ftSearchBtn').addEventListener('click', runFulltextSearch);
             document.getElementById('ftRebuildBtn').addEventListener('click', rebuildFulltextIndex);
             document.getElementById('ftKeyword').addEventListener('keyup', (e) => { if (e.key === 'Enter') runFulltextSearch(); });
@@ -1548,7 +1568,7 @@ function renderQc() {
             const topTabBar = document.getElementById('topTabBar');
 
             // 重置所有标签样式
-            [topTabPdf, topTabCopy, topTabStats, topTabArchive, topTabTasks, topTabQc, topTabProof, topTabMeta, topTabToolbox, topTabSearch].forEach(el => {
+            [topTabPdf, topTabCopy, topTabStats, topTabArchive, topTabTasks, topTabQc, topTabProof, topTabMeta, topTabToolbox, topTabSearch, topTabWatch].forEach(el => {
                 el.classList.remove('text-primary', 'border-primary', 'bg-white');
                 el.classList.add('text-slate-500', 'border-transparent');
             });
@@ -1565,6 +1585,7 @@ function renderQc() {
             metaSection.style.display = 'none';
             toolboxSection.style.display = 'none';
             searchSection.style.display = 'none';
+            watchSection.style.display = 'none';
             if (archiveMetadataPanel) archiveMetadataPanel.classList.add('hidden');
 
             if (tab === 'pdf') {
@@ -1635,7 +1656,54 @@ function renderQc() {
                 searchSection.style.display = '';
                 if (settingsPanel) settingsPanel.style.display = 'none';
                 if (topTabBar) topTabBar.classList.add('right-0');
+            } else if (tab === 'watch') {
+                topTabWatch.classList.add('text-primary', 'border-primary', 'bg-white');
+                topTabWatch.classList.remove('text-slate-500', 'border-transparent');
+                watchSection.style.display = '';
+                if (settingsPanel) settingsPanel.style.display = 'none';
+                if (topTabBar) topTabBar.classList.add('right-0');
+                loadWatchOverview();
             }
+        }
+
+        async function loadWatchOverview() {
+            const el = document.getElementById('watchResult');
+            el.textContent = '加载中…';
+            try {
+                const headers = await qcHeaders();
+                const [rulesRes, histRes] = await Promise.all([
+                    fetch(API_BASE + '/api/pdf/watch/rules', { headers }),
+                    fetch(API_BASE + '/api/pdf/watch/history?limit=20', { headers })
+                ]);
+                const rulesJson = await rulesRes.json();
+                const histJson = await histRes.json();
+                if (rulesJson.code !== 200) throw new Error(rulesJson.msg || '加载失败');
+                const rules = rulesJson.data || [];
+                const hist = histJson.data || [];
+                el.innerHTML = (rules.length ? rules.map(r =>
+                    '<div class="py-2 border-b border-border"><span class="font-semibold text-slate-800">' + qcEsc(r.name) + '</span> '
+                    + (r.enabled ? '<span class="text-green-600">监控中</span>' : '<span class="text-slate-400">已停用</span>')
+                    + ' <span class="text-slate-500">完成 ' + r.doneCount + ' · 失败 ' + r.failedCount + ' · 处理中 ' + r.submittedCount + '</span>'
+                    + '<div class="text-xs text-slate-500 break-all">' + qcEsc(r.sourceDir) + ' → ' + qcEsc(r.outputDir || '默认输出目录') + '</div>'
+                    + (r.lastError ? '<div class="text-xs text-red-600">' + qcEsc(r.lastError) + '</div>' : '')
+                    + '<button class="mt-1 px-3 py-1 border border-border rounded-lg text-xs" onclick="scanWatchRule(\'' + r.id + '\')">立即扫描</button></div>'
+                ).join('') : '<div class="mb-2">还没有监控规则，请在 Web 端创建。</div>')
+                + '<div class="font-semibold text-slate-800 mt-4 mb-1">最近记录</div>'
+                + hist.map(h => '<div class="py-1 border-b border-border text-xs">' + qcEsc(h.status) + ' '
+                    + qcEsc(h.ruleName || '') + ' ' + qcEsc(h.path || '') + ' ' + qcEsc(h.message || '') + '</div>').join('');
+            } catch (e) { el.textContent = e.message; }
+        }
+
+        async function scanWatchRule(id) {
+            const msg = document.getElementById('watchMsg');
+            try {
+                const headers = await qcHeaders();
+                const res = await fetch(API_BASE + '/api/pdf/watch/rules/' + id + '/scan', { method: 'POST', headers });
+                const json = await res.json();
+                if (json.code !== 200) throw new Error(json.msg || '扫描失败');
+                msg.textContent = '已开始扫描';
+                setTimeout(loadWatchOverview, 2000);
+            } catch (e) { msg.textContent = e.message; }
         }
 
         async function runToolbox() {
