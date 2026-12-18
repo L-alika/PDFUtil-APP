@@ -66,6 +66,8 @@ public class FolderWatchService {
     private static final String WATCH_FILE = "watch.json";
     private static final int MAX_HISTORY = 500;
     private static final int MAX_FILES_PER_TASK = 500;
+    /** 每轮最多哈希核对的未变处置失败文件数，超出部分轮转到后续扫描 */
+    private static final int MAX_DISPOSITION_CHECKS_PER_SCAN = 500;
     private static final long HASH_MAX_BYTES = 200L * 1024 * 1024;
     private static final long[] RETRY_BACKOFF_MS = {60_000L, 300_000L, 900_000L, 3_600_000L};
     private static final List<String> SUPPORTED_EXTS = Arrays.asList(
@@ -90,6 +92,8 @@ public class FolderWatchService {
     /** 稳定检测中间态：key -> [size, mtime, 连续不变次数]，仅内存，重启重新计数更安全 */
     private final Map<String, long[]> stability = new ConcurrentHashMap<>();
     private final Map<String, Boolean> scanning = new ConcurrentHashMap<>();
+    /** 处置失败文件轮转核对游标：ruleId -> 下一轮跳过的前 N 个（遍历顺序稳定） */
+    private final Map<String, Integer> dispositionCheckOffset = new ConcurrentHashMap<>();
     private ScheduledExecutorService scheduler;
 
     @PostConstruct
@@ -597,7 +601,15 @@ public class FolderWatchService {
             }
         }
         List<File> candidates = new ArrayList<>();
-        collectFiles(rule, source, candidates, manual, now, new int[]{0});
+        int dispositionOffset = dispositionCheckOffset.getOrDefault(rule.getId(), 0);
+        int[] dispositionStats = new int[]{0, 0}; // [本轮见到, 本轮收集核对]
+        collectFiles(rule, source, candidates, manual, now, new int[]{0},
+                dispositionOffset, dispositionStats);
+        // 轮转游标：本轮核对完一批下一轮接着核对后面的，绕回开头；
+        // 这样处置失败文件再多，每轮收集/哈希有界，且每个最终都会被核对到。
+        int nextOffset = dispositionOffset + dispositionStats[1];
+        dispositionCheckOffset.put(rule.getId(),
+                nextOffset >= dispositionStats[0] ? 0 : nextOffset);
         List<File> ready = new ArrayList<>();
         Map<String, String> readyHashes = new HashMap<>();
         for (File file : candidates) {
@@ -749,7 +761,7 @@ public class FolderWatchService {
      * 文件占满名额，后面子目录的新文件每轮都扫不到。
      */
     private void collectFiles(WatchRule rule, File dir, List<File> out, boolean manual, long now,
-                              int[] counted) {
+                              int[] counted, int dispositionOffset, int[] dispositionStats) {
         if (counted[0] >= 5000) {
             return;
         }
@@ -780,7 +792,7 @@ public class FolderWatchService {
                 if (item.getName().startsWith(".")) {
                     continue;
                 }
-                collectFiles(rule, item, out, manual, now, counted);
+                collectFiles(rule, item, out, manual, now, counted, dispositionOffset, dispositionStats);
             } else if (item.isFile()) {
                 String name = item.getName();
                 if (name.startsWith(".") || name.startsWith("~$")) {
@@ -821,7 +833,15 @@ public class FolderWatchService {
                             continue;
                         }
                         if ("DONE_DISPOSITION_FAILED".equals(entry.getStatus())) {
-                            // 收集但不占上限，scanRule 哈希核对未变才丢弃
+                            // 收集但不占 5000 上限，scanRule 哈希核对未变才丢弃；
+                            // 但每轮只收集一批轮转核对，防处置失败文件成千上万时
+                            // 候选列表无界增长、每轮全量哈希堵住扫描线程。
+                            dispositionStats[0]++;
+                            if (dispositionStats[0] <= dispositionOffset
+                                    || dispositionStats[1] >= MAX_DISPOSITION_CHECKS_PER_SCAN) {
+                                continue;
+                            }
+                            dispositionStats[1]++;
                             uncounted = true;
                         }
                     }
