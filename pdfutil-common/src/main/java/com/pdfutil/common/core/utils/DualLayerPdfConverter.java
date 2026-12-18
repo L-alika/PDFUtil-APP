@@ -978,6 +978,12 @@ public class DualLayerPdfConverter {
         // 设置环境变量（禁用PaddleOCR模型源检查）
         Map<String, String> env = pb.environment();
         env.put("DISABLE_MODEL_SOURCE_CHECK", "True");
+        String ocrModelVersion = System.getProperty("ocr.model.version");
+        if (ocrModelVersion != null && !ocrModelVersion.isEmpty()) {
+            env.put("OCR_MODEL_VERSION", ocrModelVersion);
+            env.put("RAPIDOCR_MODEL_VERSION", ocrModelVersion);
+            env.put("PADDLEOCR_MODEL_VERSION", ocrModelVersion);
+        }
 
         Process process = null;
         BufferedReader br = null;
@@ -1052,6 +1058,12 @@ public class DualLayerPdfConverter {
         // 设置环境变量（禁用PaddleOCR模型源检查）
         Map<String, String> env = pb.environment();
         env.put("DISABLE_MODEL_SOURCE_CHECK", "True");
+        String ocrModelVersion = System.getProperty("ocr.model.version");
+        if (ocrModelVersion != null && !ocrModelVersion.isEmpty()) {
+            env.put("OCR_MODEL_VERSION", ocrModelVersion);
+            env.put("RAPIDOCR_MODEL_VERSION", ocrModelVersion);
+            env.put("PADDLEOCR_MODEL_VERSION", ocrModelVersion);
+        }
 
         Process process = null;
         BufferedReader stdoutReader = null;

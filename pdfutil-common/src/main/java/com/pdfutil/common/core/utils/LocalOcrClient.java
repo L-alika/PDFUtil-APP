@@ -458,6 +458,14 @@ public class LocalOcrClient {
             env.put("RAPIDOCR_THREAD_NUM", rapidThreadNum);
         }
 
+        // OCR模型版本（application.yml pdfutil.pdf.ocrModelVersion，默认 v6）
+        String ocrModelVersion = System.getProperty("ocr.model.version");
+        if (StringUtils.isNotEmpty(ocrModelVersion)) {
+            env.put("OCR_MODEL_VERSION", ocrModelVersion);
+            env.put("RAPIDOCR_MODEL_VERSION", ocrModelVersion);
+            env.put("PADDLEOCR_MODEL_VERSION", ocrModelVersion);
+        }
+
         return env;
     }
 
