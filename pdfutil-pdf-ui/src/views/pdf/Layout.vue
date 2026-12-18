@@ -80,7 +80,8 @@
                   <path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
                 </svg>
                 <span>批量任务中心</span>
-
+              </span>
+            </button>
             <button
               type="button"
               class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-[13px] font-medium transition-craft cursor-pointer"
@@ -92,6 +93,11 @@
                   <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/>
                 </svg>
                 <span>转换前质检</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-[13px] font-medium transition-craft cursor-pointer"
               :class="currentRoute.includes('/pdf/proofreading') ? 'bg-brand-50 text-brand-600 shadow-craft-sm border border-brand-100' : 'text-ink-secondary hover:bg-canvas-hover hover:text-ink-primary'"
               @click="navigateProofreading"
             >
