@@ -1,6 +1,7 @@
 package com.pdfutil.pdf.dao;
 
 import com.alibaba.fastjson.JSON;
+import com.pdfutil.pdf.utils.AtomicFileWriter;
 import com.pdfutil.pdf.domain.DocPage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -73,7 +74,7 @@ public class DocPageDao {
                 all.addAll(pages);
             }
             String json = JSON.toJSONString(all, false);
-            Files.writeString(storageFile.toPath(), json, StandardCharsets.UTF_8);
+            AtomicFileWriter.writeString(storageFile.toPath(), json);
         } catch (Exception e) {
             log.error("持久化本地分页正文记录失败: {}", e.getMessage());
         }

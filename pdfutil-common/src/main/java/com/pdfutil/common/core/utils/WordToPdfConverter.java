@@ -19,7 +19,6 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Word文档转PDF工具类
@@ -322,34 +321,14 @@ public class WordToPdfConverter {
 
         log.debug("LibreOffice 命令: {}", String.join(" ", command));
 
-        // 执行命令
-        ProcessBuilder pb = new ProcessBuilder(command);
-        pb.redirectErrorStream(true);
-
-        Process process = null;
-        BufferedReader br = null;
-
-        try {
-            process = pb.start();
-
-            // 读取输出
-            br = new BufferedReader(
-                new InputStreamReader(process.getInputStream(), "UTF-8")
-            );
-
-            String line;
-            StringBuilder output = new StringBuilder();
-            while ((line = br.readLine()) != null) {
-                output.append(line).append("\n");
-                log.debug("[LibreOffice-LOG] {}", line);
-            }
-
-            int exitCode = waitForProcess(process, 3600, "LibreOffice转换");
-
-            if (exitCode != 0) {
-                throw new IOException("LibreOffice 转换失败，exitCode=" + exitCode +
-                    ", output=" + output);
-            }
+        // 原实现先 readLine 读到 EOF 再 waitFor(3600)：LibreOffice 挂死时
+        // EOF 永不到来、超时形同虚设，转换线程永久阻塞。改走 ProcessManager。
+        ProcessManager.ProcessResult result = ProcessManager.execute(
+                java.util.Arrays.asList(command), null, 3600_000L, true);
+        if (result.getExitCode() != 0) {
+            throw new IOException("LibreOffice 转换失败，exitCode=" + result.getExitCode() +
+                    ", output=" + result.getStdout());
+        }
 
             // 查找生成的 PDF 文件
             String baseFileName = inputFile.getName();
@@ -365,19 +344,6 @@ public class WordToPdfConverter {
             }
 
             return tempPdfPath;
-        } finally {
-            // 确保资源被正确关闭
-            if (br != null) {
-                try {
-                    br.close();
-                } catch (IOException e) {
-                    log.warn("关闭BufferedReader失败", e);
-                }
-            }
-            if (process != null) {
-                process.destroy();
-            }
-        }
     }
 
     /**
@@ -454,37 +420,6 @@ public class WordToPdfConverter {
      */
     private static boolean isWindows() {
         return System.getProperty("os.name").toLowerCase().contains("windows");
-    }
-
-    /**
-     * 等待进程结束（带超时保护）
-     *
-     * @param process 进程对象
-     * @param timeoutSeconds 超时时间（秒）
-     * @param operation 操作描述（用于日志）
-     * @return 进程退出码
-     * @throws IOException 超时或进程异常时抛出
-     */
-    private static int waitForProcess(Process process, int timeoutSeconds, String operation) throws IOException, InterruptedException {
-        if (process == null) {
-            throw new IllegalArgumentException("进程对象不能为空");
-        }
-
-        boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
-        if (!finished) {
-            // 超时，强制终止进程
-            log.warn("进程超时（{}秒），强制终止: {}", timeoutSeconds, operation);
-            process.destroyForcibly();
-            // 等待进程完全终止
-            try {
-                process.waitFor(2, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            throw new IOException("进程执行超时（超过" + timeoutSeconds + "秒）: " + operation);
-        }
-
-        return process.exitValue();
     }
 
     /**

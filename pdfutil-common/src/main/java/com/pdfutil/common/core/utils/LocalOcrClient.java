@@ -813,7 +813,8 @@ public class LocalOcrClient {
 
         private synchronized int getMaxPoolSize() {
             if (maxPoolSize == -1) {
-                maxPoolSize = Integer.getInteger("pdfutil.pdf.localOcrMaxConcurrent", 4);
+                // 配置为 0/负数会让池永远借不出服务，钳制到至少 1
+                maxPoolSize = Math.max(1, Integer.getInteger("pdfutil.pdf.localOcrMaxConcurrent", 4));
             }
             return maxPoolSize;
         }
@@ -870,8 +871,8 @@ public class LocalOcrClient {
         }
 
         public synchronized void returnService(ResidentOcrService service) {
-            activeServices.remove(service);
-            if (service != null) {
+            boolean wasActive = activeServices.remove(service);
+            if (service != null && wasActive && !idleServices.contains(service)) {
                 // 【修复15】添加健康状态检查，只归还健康的服务
                 if (service.isAlive() && service.healthy) {
                     idleServices.add(service);
@@ -1125,9 +1126,12 @@ public class LocalOcrClient {
         }
 
         private String readResponseLine(int timeoutMs) throws Exception {
+            // 捕获当前 reader：超时重启后旧任务若才被调度，不能去读新进程的
+            // 响应行（会偷走下一次请求的响应导致 ID 错位）
+            final BufferedReader currentReader = reader;
             CompletableFuture<String> future = CompletableFuture.supplyAsync(() -> {
                 try {
-                    return reader.readLine();
+                    return currentReader.readLine();
                 } catch (IOException e) {
                     throw new RuntimeException(e);
                 }
@@ -1178,16 +1182,12 @@ public class LocalOcrClient {
                 return;  // 已经清理过了
             }
 
-            // 【修复12】按顺序安全关闭资源，避免资源泄漏
-            // 1. 先关闭输出流，停止发送新数据
+            // 顺序：先关 stdin，再终止进程，最后关 stdout。
+            // BufferedReader.close() 与阻塞中的 readLine() 争同一把锁，
+            // 进程不死时先关 reader 会让超时清理本身永久阻塞。
             closeQuietly(writer);
             writer = null;
 
-            // 2. 再关闭输入流，停止接收数据
-            closeQuietly(reader);
-            reader = null;
-
-            // 3. 最后终止进程
             if (process != null) {
                 if (process.isAlive()) {
                     log.debug("终止 OCR 进程 (PID: {})", getPid(process));
@@ -1210,6 +1210,9 @@ public class LocalOcrClient {
                 }
                 process = null;
             }
+
+            closeQuietly(reader);
+            reader = null;
 
             // 标记为不健康
             healthy = false;

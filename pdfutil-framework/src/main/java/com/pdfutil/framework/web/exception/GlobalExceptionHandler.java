@@ -68,7 +68,7 @@ public class GlobalExceptionHandler
     {
         String requestURI = request.getRequestURI();
         log.error("请求地址'{}',发生未知异常.", requestURI, e);
-        return AjaxResult.error(e.getMessage());
+        return AjaxResult.error(e.getMessage() != null ? e.getMessage() : "服务器内部错误");
     }
 
     /**
@@ -79,7 +79,7 @@ public class GlobalExceptionHandler
     {
         String requestURI = request.getRequestURI();
         log.error("请求地址'{}',发生系统异常.", requestURI, e);
-        return AjaxResult.error(e.getMessage());
+        return AjaxResult.error(e.getMessage() != null ? e.getMessage() : "服务器内部错误");
     }
 
     /**
@@ -124,7 +124,8 @@ public class GlobalExceptionHandler
             value = EscapeUtil.clean(value);
         }
         log.error("请求参数类型不匹配'{}',发生系统异常.", requestURI, e);
-        return AjaxResult.error(String.format("请求参数类型不匹配，参数[%s]要求类型为：'%s'，但输入值为：'%s'", e.getName(), e.getRequiredType().getName(), value));
+        String requiredType = e.getRequiredType() != null ? e.getRequiredType().getName() : "未知";
+        return AjaxResult.error(String.format("请求参数类型不匹配，参数[%s]要求类型为：'%s'，但输入值为：'%s'", e.getName(), requiredType, value));
     }
 
     /**
@@ -134,8 +135,9 @@ public class GlobalExceptionHandler
     public AjaxResult handleBindException(BindException e)
     {
         log.error(e.getMessage(), e);
-        String message = e.getAllErrors().get(0).getDefaultMessage();
-        return AjaxResult.error(message);
+        String message = e.getAllErrors().isEmpty() ? "参数校验失败"
+                : e.getAllErrors().get(0).getDefaultMessage();
+        return AjaxResult.error(message != null ? message : "参数校验失败");
     }
 
     /**

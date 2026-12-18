@@ -1,6 +1,7 @@
 package com.pdfutil.pdf.dao;
 
 import com.alibaba.fastjson.JSON;
+import com.pdfutil.pdf.utils.AtomicFileWriter;
 import com.pdfutil.pdf.domain.DocTask;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -64,7 +65,7 @@ public class DocTaskDao {
         if (storageFile == null) return;
         try {
             String json = JSON.toJSONString(new ArrayList<>(localCache.values()), true);
-            Files.writeString(storageFile.toPath(), json, StandardCharsets.UTF_8);
+            AtomicFileWriter.writeString(storageFile.toPath(), json);
         } catch (Exception e) {
             log.error("持久化本地任务记录失败: {}", e.getMessage());
         }

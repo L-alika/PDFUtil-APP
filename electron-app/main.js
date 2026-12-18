@@ -776,7 +776,13 @@ function createWindow() {
     });
 
     mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-        shell.openExternal(url);
+        // 只放行 http/https：file:/自定义协议可能被页面内容用来拉起本地程序
+        try {
+            const parsed = new URL(url);
+            if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                shell.openExternal(url);
+            }
+        } catch (e) { /* 非法 URL 直接拒绝 */ }
         return { action: 'deny' };
     });
 
@@ -856,17 +862,22 @@ function stopJavaBackend() {
                 proc.kill('SIGTERM');
             } catch (e) {}
 
-            // 延迟1.5秒后如果还在运行，再强制终止
+            // 延迟1.5秒后如果还在运行，再强制终止。必须确认原进程仍存活：
+            // 已正常退出时 pid 可能被系统复用，无条件 taskkill 会误杀无关进程树。
             setTimeout(() => {
                 try {
-                    spawn('taskkill', ['/pid', pid, '/f', '/t'], { shell: true });
+                    if (pid && proc.exitCode === null && proc.signalCode === null) {
+                        spawn('taskkill', ['/pid', String(pid), '/f', '/t']);
+                    }
                 } catch (e) {}
             }, 1500);
         } else {
             proc.kill('SIGTERM');
             setTimeout(() => {
                 try {
-                    proc.kill('SIGKILL');
+                    if (proc.exitCode === null && proc.signalCode === null) {
+                        proc.kill('SIGKILL');
+                    }
                 } catch (e) {}
             }, 1500);
         }
@@ -935,55 +946,73 @@ async function readFile(filePath) {
 }
 
 // 下载文件
-async function downloadFile(url, saveDir, filename) {
+async function downloadFile(url, saveDir, filename, redirectCount = 0) {
     return new Promise((resolve, reject) => {
         try {
-            // 确保目录存在
+            if (redirectCount > 5) {
+                reject(new Error('下载重定向次数过多'));
+                return;
+            }
+            const parsed = new URL(url);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                reject(new Error('仅支持 http/https 下载'));
+                return;
+            }
             if (!fs.existsSync(saveDir)) {
                 fs.mkdirSync(saveDir, { recursive: true });
             }
-
-            const fileName = filename || url.split('/').pop() || 'download.pdf';
+            // 文件名只取 basename 并解码：URL 路径含 ../ 时不能写出 saveDir，
+            // 查询串也不能进入文件名
+            let rawName = filename || decodeURIComponent(parsed.pathname.split('/').pop() || '');
+            rawName = path.basename(rawName.replace(/\\/g, '/'));
+            const fileName = rawName || 'download.pdf';
             const filePath = path.join(saveDir, fileName);
+            const client = parsed.protocol === 'https:' ? https : http;
 
-            // 判断使用 http 还是 https
-            const client = url.startsWith('https:') ? https : http;
-
-            const request = client.get(url, (response) => {
-                if (response.statusCode === 302 || response.statusCode === 301) {
-                    // 重定向
-                    downloadFile(response.headers.location, saveDir, filename)
+            const request = client.get(parsed, (response) => {
+                if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
+                    response.resume();
+                    const location = response.headers.location;
+                    if (!location) {
+                        reject(new Error('下载重定向缺少 Location'));
+                        return;
+                    }
+                    // 相对重定向需基于当前 URL 解析，递归时保留次数上限防环
+                    downloadFile(new URL(location, parsed).toString(), saveDir, filename, redirectCount + 1)
                         .then(resolve)
                         .catch(reject);
                     return;
                 }
-
                 if (response.statusCode !== 200) {
+                    response.resume();
                     reject(new Error(`下载失败，状态码: ${response.statusCode}`));
                     return;
                 }
-
                 const fileStream = fs.createWriteStream(filePath);
-                response.pipe(fileStream);
-
+                let settled = false;
+                const fail = (err) => {
+                    if (settled) return;
+                    settled = true;
+                    fileStream.destroy();
+                    try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch (e) {}
+                    reject(err);
+                };
+                // 响应中途断开时不能把半截文件当成功
+                response.on('error', fail);
+                response.on('aborted', () => fail(new Error('下载连接中断')));
+                fileStream.on('error', fail);
                 fileStream.on('finish', () => {
+                    if (settled) return;
+                    settled = true;
                     fileStream.close();
                     resolve({ success: true, filePath });
                 });
-
-                fileStream.on('error', (err) => {
-                    try {
-                        if (fs.existsSync(filePath)) {
-                            fs.unlinkSync(filePath);
-                        }
-                    } catch (e) {}
-                    reject(err);
-                });
+                response.pipe(fileStream);
             });
-
-            request.on('error', (err) => {
-                reject(err);
+            request.setTimeout(60000, () => {
+                request.destroy(new Error('下载超时'));
             });
+            request.on('error', reject);
         } catch (error) {
             reject(error);
         }
@@ -1004,7 +1033,9 @@ ipcMain.handle('read-logs', (event, maxLines) => {
         if (fs.existsSync(logFilePath)) {
             const content = fs.readFileSync(logFilePath, 'utf8');
             const lines = content.split('\n').filter(l => l.trim().length > 0);
-            return lines.slice(-(maxLines || 500));
+            // maxLines 为负数时 slice(-(-n)) 会返回几乎全部日志，钳制范围
+            const limit = Math.min(5000, Math.max(1, Math.floor(maxLines) || 500));
+            return lines.slice(-limit);
         }
     } catch (e) {
         log(`读取应用日志失败: ${e.message}`);

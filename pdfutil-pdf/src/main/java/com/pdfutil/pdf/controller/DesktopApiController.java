@@ -429,7 +429,9 @@ public class DesktopApiController extends BaseController {
 
         try {
             response.setContentType("application/octet-stream");
-            String encodedFileName = URLEncoder.encode(record.getTargetFileName(), StandardCharsets.UTF_8.name())
+            String encodedFileName = URLEncoder.encode(
+                    record.getTargetFileName() != null ? record.getTargetFileName() : file.getName(),
+                    StandardCharsets.UTF_8.name())
                     .replace("+", "%20");
             response.setHeader("Content-Disposition", "attachment; filename=\"" + encodedFileName + "\"");
             response.setContentLengthLong(file.length());
@@ -2092,7 +2094,8 @@ public class DesktopApiController extends BaseController {
             try {
                 Long id = Long.parseLong(idStr.trim());
                 PdfConvertRecord record = pdfConvertRecordService.selectPdfConvertRecordById(id);
-                if (record != null && "1".equals(record.getStatus())) {
+                // 待处理(0)与转换中(1)都应可取消；只认 1 会让排队中的任务取消无效
+                if (record != null && ("0".equals(record.getStatus()) || "1".equals(record.getStatus()))) {
                     // 设置取消标志，让转换线程能够检测到
                     taskCancelFlags.put(String.valueOf(id), true);
 

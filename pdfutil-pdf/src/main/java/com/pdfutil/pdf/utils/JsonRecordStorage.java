@@ -44,7 +44,8 @@ public class JsonRecordStorage {
     private AtomicLong idGenerator = new AtomicLong(0);
     private final Object lock = new Object();
     // 增加内存缓存以极大提高高并发读取性能并避免高频磁盘I/O与CPU消耗
-    private final List<PdfConvertRecord> cache = new java.util.concurrent.CopyOnWriteArrayList<>();
+    // volatile 引用整体替换：clear()+addAll() 会让并发读者短暂看到空/半截列表
+    private volatile List<PdfConvertRecord> cache = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     @PostConstruct
     public void init() {
@@ -69,19 +70,29 @@ public class JsonRecordStorage {
             if (StringUtils.isNotEmpty(content) && !content.trim().isEmpty()) {
                 JSONArray array = JSON.parseArray(content);
                 List<PdfConvertRecord> records = new ArrayList<>();
-                for (int i = 0; i < array.size(); i++) {
-                    JSONObject obj = array.getJSONObject(i);
-                    PdfConvertRecord record = obj.toJavaObject(PdfConvertRecord.class);
-                    records.add(record);
+                if (array != null) {
+                    for (int i = 0; i < array.size(); i++) {
+                        JSONObject obj = array.getJSONObject(i);
+                        if (obj == null) {
+                            continue;
+                        }
+                        PdfConvertRecord record = obj.toJavaObject(PdfConvertRecord.class);
+                        if (record != null) {
+                            records.add(record);
+                        }
+                    }
                 }
-                cache.addAll(records);
+                cache = new java.util.concurrent.CopyOnWriteArrayList<>(records);
             }
 
             // 初始化ID生成器
             if (!cache.isEmpty()) {
-                Long maxId = cache.stream()
+                // 旧数据可能含 null id，naturalOrder 对 null 抛 NPE 会导致启动失败
+                long maxId = cache.stream()
                         .map(PdfConvertRecord::getId)
-                        .max(Comparator.naturalOrder())
+                        .filter(java.util.Objects::nonNull)
+                        .mapToLong(Long::longValue)
+                        .max()
                         .orElse(0L);
                 idGenerator.set(maxId + 1);
             }
@@ -116,20 +127,24 @@ public class JsonRecordStorage {
                 if (parent != null && !Files.exists(parent)) {
                     Files.createDirectories(parent);
                 }
-                Path tmpFile = recordsFilePath.resolveSibling(RECORDS_FILE + ".tmp." + System.currentTimeMillis());
-                Files.write(tmpFile, bytes);
+                Path tmpFile = recordsFilePath.resolveSibling(
+                        RECORDS_FILE + ".tmp." + java.util.UUID.randomUUID());
                 try {
-                    Files.move(tmpFile, recordsFilePath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                } catch (Exception e) {
-                    // 部分文件系统或Windows跨卷不支持ATOMIC_MOVE时回退到普通REPLACE_EXISTING
-                    Files.move(tmpFile, recordsFilePath, StandardCopyOption.REPLACE_EXISTING);
+                    Files.write(tmpFile, bytes);
+                    try {
+                        Files.move(tmpFile, recordsFilePath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                    } catch (Exception e) {
+                        // 部分文件系统或Windows跨卷不支持ATOMIC_MOVE时回退到普通REPLACE_EXISTING
+                        Files.move(tmpFile, recordsFilePath, StandardCopyOption.REPLACE_EXISTING);
+                    }
+                } finally {
+                    // 移动失败时不残留临时文件
+                    try { Files.deleteIfExists(tmpFile); } catch (Exception ignored) { }
                 }
 
-                // 磁盘持久化成功后再更新内存缓存，确保数据一致性
-                cache.clear();
-                if (records != null) {
-                    cache.addAll(records);
-                }
+                // 磁盘持久化成功后整体替换缓存引用，读者要么看到旧列表要么看到新列表
+                cache = new java.util.concurrent.CopyOnWriteArrayList<>(
+                        records != null ? records : new ArrayList<>());
             } catch (Exception e) {
                 log.error("保存记录失败", e);
                 throw new RuntimeException("保存记录失败", e);
@@ -170,7 +185,8 @@ public class JsonRecordStorage {
         return records.stream()
                 .filter(r -> {
                     if (StringUtils.isNotEmpty(query.getSourceFileName()) &&
-                            !r.getSourceFileName().contains(query.getSourceFileName())) {
+                            (r.getSourceFileName() == null
+                                    || !r.getSourceFileName().contains(query.getSourceFileName()))) {
                         return false;
                     }
                     if (StringUtils.isNotEmpty(query.getStatus()) &&
@@ -303,14 +319,15 @@ public class JsonRecordStorage {
     public List<PdfConvertRecord> findByPage(int pageNum, int pageSize) {
         List<PdfConvertRecord> records = loadAll();
 
-        int start = (pageNum - 1) * pageSize;
-        int end = Math.min(start + pageSize, records.size());
-
-        if (start >= records.size()) {
+        // pageNum<1 / pageSize<=0 / 大页码乘法溢出都会让 subList 抛异常
+        int safePageSize = Math.max(1, pageSize);
+        long startLong = (long) (Math.max(1, pageNum) - 1) * safePageSize;
+        if (startLong >= records.size()) {
             return new ArrayList<>();
         }
-
-        return records.subList(start, end);
+        int start = (int) startLong;
+        int end = Math.min(start + safePageSize, records.size());
+        return new ArrayList<>(records.subList(start, end));
     }
 
     /**

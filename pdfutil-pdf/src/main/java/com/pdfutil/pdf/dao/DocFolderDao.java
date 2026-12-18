@@ -1,6 +1,7 @@
 package com.pdfutil.pdf.dao;
 
 import com.alibaba.fastjson.JSON;
+import com.pdfutil.pdf.utils.AtomicFileWriter;
 import com.pdfutil.pdf.domain.DocFolder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -52,7 +53,9 @@ public class DocFolderDao {
                 List<DocFolder> list = JSON.parseArray(json, DocFolder.class);
                 if (list != null) {
                     for (DocFolder f : list) {
-                        localCache.put(f.getId(), f);
+                        if (f != null && f.getId() != null) {
+                            localCache.put(f.getId(), f);
+                        }
                     }
                 }
             }
@@ -65,7 +68,7 @@ public class DocFolderDao {
         if (storageFile == null) return;
         try {
             String json = JSON.toJSONString(new ArrayList<>(localCache.values()), true);
-            Files.writeString(storageFile.toPath(), json, StandardCharsets.UTF_8);
+            AtomicFileWriter.writeString(storageFile.toPath(), json);
         } catch (Exception e) {
             log.error("持久化本地目录文件夹失败: {}", e.getMessage());
         }
@@ -107,6 +110,9 @@ public class DocFolderDao {
     }
 
     public int update(DocFolder folder) {
+        if (folder == null || folder.getId() == null) {
+            return 0;
+        }
         folder.setUpdateTime(new Date());
         localCache.put(folder.getId(), folder);
         persistLocal();
@@ -122,6 +128,9 @@ public class DocFolderDao {
     }
 
     public int delete(String id) {
+        if (id == null) {
+            return 0;
+        }
         Set<String> toDeleteIds = new HashSet<>();
         collectDescendantIds(id, toDeleteIds);
         toDeleteIds.add(id);

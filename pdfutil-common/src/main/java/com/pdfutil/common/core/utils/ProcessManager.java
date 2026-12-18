@@ -55,12 +55,14 @@ public class ProcessManager {
         final String command;
         final long startTime;
         final String threadName;
+        final long timeoutMs;
         volatile boolean finished = false;
 
-        ProcessInfo(long id, Process process, String command) {
+        ProcessInfo(long id, Process process, String command, long timeoutMs) {
             this.id = id;
             this.process = process;
             this.command = command;
+            this.timeoutMs = timeoutMs;
             this.startTime = System.currentTimeMillis();
             this.threadName = Thread.currentThread().getName();
         }
@@ -152,8 +154,10 @@ public class ProcessManager {
                 continue;
             }
 
-            // 检查是否超时运行（可能是僵尸进程）
-            if (info.getRunningTime() > maxRunTime) {
+            // 检查是否超时运行（可能是僵尸进程）。调用方配置的超时可以超过
+            // 10 分钟（如大文件 OCR），清理线程不能抢先杀掉合法长任务。
+            long allowedRunTime = Math.max(maxRunTime, info.timeoutMs + 60_000L);
+            if (info.getRunningTime() > allowedRunTime) {
                 log.warn("发现僵尸进程 [id={}, command={}, running={}ms]，强制终止",
                     info.id, info.command, info.getRunningTime());
                 destroyProcess(info.process, "僵尸进程清理");
@@ -228,8 +232,10 @@ public class ProcessManager {
         // 进程输出读取线程
         Thread stdoutThread = null;
         Thread stderrThread = null;
-        StringBuilder stdoutBuilder = new StringBuilder();
-        StringBuilder stderrBuilder = new StringBuilder();
+        // 读取线程写、主线程读：join 超时（孙进程占着管道）时仍会并发访问，
+        // StringBuilder 非线程安全可能损坏内部状态，用 StringBuffer
+        StringBuffer stdoutBuilder = new StringBuffer();
+        StringBuffer stderrBuilder = new StringBuffer();
 
         // 用于存储输入流引用，以便在超时时关闭
         final InputStream[] stdoutStreamRef = new InputStream[1];
@@ -241,7 +247,7 @@ public class ProcessManager {
 
             // 注册活跃进程
             long processId = processIdGenerator.incrementAndGet();
-            processInfo = new ProcessInfo(processId, process, commandStr);
+            processInfo = new ProcessInfo(processId, process, commandStr, timeoutMs);
             activeProcesses.put(processId, processInfo);
 
             log.debug("进程已启动 [id={}, pid={}]", processId, getPid(process));
@@ -352,6 +358,10 @@ public class ProcessManager {
 
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            // 中断时强制终止子进程，避免取消转换后 OCR/LibreOffice 仍在后台跑
+            if (process != null) {
+                destroyProcess(process, "执行被中断");
+            }
             throw new IOException("进程执行被中断", e);
         } finally {
             // 标记进程完成
