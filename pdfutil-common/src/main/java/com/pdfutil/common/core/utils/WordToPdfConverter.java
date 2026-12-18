@@ -266,6 +266,29 @@ public class WordToPdfConverter {
      * @return 临时 PDF 文件路径
      * @throws Exception 转换失败时抛出异常
      */
+    /**
+     * Office 文档转临时 PDF（供 OFD 等下游转换复用）。
+     * 返回临时目录中的 PDF 路径，调用方负责删除该文件及其父临时目录。
+     */
+    public static String convertOfficeToTempPdf(String inputPath) throws Exception {
+        if (inputPath == null || inputPath.trim().isEmpty()) {
+            throw new IllegalArgumentException("输入文件路径不能为空");
+        }
+        File inputFile = new File(inputPath);
+        if (!inputFile.exists()) {
+            throw new FileNotFoundException("输入文件不存在: " + inputPath);
+        }
+        String ext = getFileExtension(inputPath).toLowerCase();
+        if (!isSupportedFormat(ext)) {
+            throw new IllegalArgumentException("不支持的 Office 文件格式: " + ext);
+        }
+        return convertOfficeToPdf(inputPath);
+    }
+
+    public static boolean isOfficeFormat(String extension) {
+        return extension != null && isSupportedFormat(extension.toLowerCase());
+    }
+
     private static String convertOfficeToPdf(String inputPath) throws Exception {
         String libreOfficePath = getLibreOfficePath();
         File inputFile = new File(inputPath);

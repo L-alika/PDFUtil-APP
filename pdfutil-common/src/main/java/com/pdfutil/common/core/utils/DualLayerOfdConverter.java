@@ -9,7 +9,10 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -35,6 +38,19 @@ public class DualLayerOfdConverter {
     private static final int PDF_EXTRACT_DPI = 200; // PDF 转 OFD 时也使用 200 DPI
 
     /**
+     * 单次 OFD 转换（含合并）页数上限。当前实现把全部页面图片路径与 OCR 结果
+     * 驻留内存、逐页合成，超大文档有 OOM 风险；超限明确报错并提示拆分，
+     * 不静默截断。可通过 -Dpdfutil.ofd.maxPages 调整（1..10000）。
+     */
+    static int maxPages() {
+        int v = Integer.getInteger("pdfutil.ofd.maxPages", 2000);
+        return Math.max(1, Math.min(10000, v));
+    }
+
+    /** 单张图片像素上限（宽*高），防异常大图撑爆内存 */
+    private static final long MAX_IMAGE_PIXELS = 150_000_000L;
+
+    /**
      * 将 OFD 或图片转换为单层 OFD（无OCR文字层）
      *
      * @param inputPath  输入文件路径
@@ -51,19 +67,8 @@ public class DualLayerOfdConverter {
         }
 
         File inputFile = new File(inputPath);
-        if (!inputFile.exists()) {
-            throw new FileNotFoundException("输入文件不存在: " + inputPath + " (绝对路径: " + inputFile.getAbsolutePath() + ")");
-        }
-        if (!inputFile.canRead()) {
-            throw new FileNotFoundException("无法读取输入文件，请检查文件权限: " + inputPath);
-        }
-
-        // 确保输出目录存在
-        File outputFile = new File(outputPath);
-        File outputDir = outputFile.getParentFile();
-        if (outputDir != null && !outputDir.exists()) {
-            outputDir.mkdirs();
-        }
+        int expectedPages = preflightInput(inputFile);
+        Path tempOutput = prepareTempOutput(inputFile, outputPath);
 
         // 创建唯一的临时目录存放拆分出的图片（使用UUID确保唯一性）
         String uniqueId = java.util.UUID.randomUUID().toString().replace("-", "");
@@ -82,7 +87,7 @@ public class DualLayerOfdConverter {
                 log.info("输入为 PDF，开始拆分为图片, DPI={}", PDF_EXTRACT_DPI);
                 sourceDpi = PDF_EXTRACT_DPI;
                 // 使用 pdf2image 将 PDF 转换为图片
-                convertPdfToImages(inputPath, tempDir, imagePaths);
+                convertPdfToImages(inputPath, tempDir, imagePaths, expectedPages);
                 log.info("PDF 拆分完成，共得到 {} 页图片", imagePaths.size());
             } else if (isOfd) {
                 log.info("输入为 OFD，开始拆分为图片, DPI={}", OFD_EXTRACT_DPI);
@@ -92,21 +97,13 @@ public class DualLayerOfdConverter {
                     exporter.export();
                 }
 
-                // 读取导出的页面图片（从 0 开始自增）
-                int pageIndex = 0;
-                while (true) {
-                    File pageImg = new File(tempDir, pageIndex + ".png");
-                    if (pageImg.exists()) {
-                        imagePaths.add(pageImg.getAbsolutePath());
-                        pageIndex++;
-                    } else {
-                        break;
-                    }
-                }
+                // 按页号顺序收集并与源页数核对，缺页明确报错而非静默截断
+                imagePaths.addAll(collectOfdPageImages(new File(tempDir), expectedPages));
                 log.info("OFD 拆分完成，共得到 {} 页图片", imagePaths.size());
             } else if (isImageFile(inputPath)) {
                 log.info("输入为图片，直接使用进行单层 OFD 转化");
-                imagePaths.add(inputPath);
+                // 多页 TIFF 逐帧拆出（顺序即帧序），单帧图片原样使用
+                imagePaths.addAll(extractImagePages(inputFile, tempDir, expectedPages));
 
                 // 读取图片以获取像素宽高，用于推断 DPI
                 int imgW = 0;
@@ -131,13 +128,17 @@ public class DualLayerOfdConverter {
             if (imagePaths.isEmpty()) {
                 throw new RuntimeException("无可用页面图片进行转换");
             }
+            if (imagePaths.size() != expectedPages) {
+                throw new RuntimeException("页面图片数与源文件页数不一致: 图片 "
+                        + imagePaths.size() + " 页，源文件 " + expectedPages + " 页");
+            }
 
             // 调用 OfdTextLayerAdder 合成单层 OFD（无文字层）
             log.info("调用 OfdTextLayerAdder 生成单层OFD, sourceDpi=" + sourceDpi);
             try {
                 OfdTextLayerAdder.createSingleLayerOfdFromImages(
                     imagePaths.toArray(new String[0]),
-                    outputPath,
+                    tempOutput.toString(),
                     sourceDpi
                 );
             } catch (Exception e) {
@@ -153,8 +154,13 @@ public class DualLayerOfdConverter {
                 throw new RuntimeException("单层OFD合成过程失败：" + errorMessage, e);
             }
 
+            // 产物校验（结构/页数）通过后才落到正式输出路径，失败删半成品
+            validateAndPublish(tempOutput, outputPath, expectedPages);
             log.info("单层 OFD 转换成功: {}", outputPath);
 
+        } catch (Exception e) {
+            deleteQuietly(tempOutput);
+            throw e;
         } finally {
             // 清理临时目录
             DualLayerPdfConverter.deleteDirectory(new File(tempDir));
@@ -178,19 +184,8 @@ public class DualLayerOfdConverter {
         }
 
         File inputFile = new File(inputPath);
-        if (!inputFile.exists()) {
-            throw new FileNotFoundException("输入文件不存在: " + inputPath + " (绝对路径: " + inputFile.getAbsolutePath() + ")");
-        }
-        if (!inputFile.canRead()) {
-            throw new FileNotFoundException("无法读取输入文件，请检查文件权限: " + inputPath);
-        }
-
-        // 确保输出目录存在
-        File outputFile = new File(outputPath);
-        File outputDir = outputFile.getParentFile();
-        if (outputDir != null && !outputDir.exists()) {
-            outputDir.mkdirs();
-        }
+        int expectedPages = preflightInput(inputFile);
+        Path tempOutput = prepareTempOutput(inputFile, outputPath);
 
         // 创建唯一的临时目录存放拆分出的图片（使用UUID确保唯一性）
         String uniqueId = java.util.UUID.randomUUID().toString().replace("-", "");
@@ -211,7 +206,7 @@ public class DualLayerOfdConverter {
                 log.info("输入为 PDF，开始拆分为图片, DPI={}", PDF_EXTRACT_DPI);
                 sourceDpi = PDF_EXTRACT_DPI;
                 // 使用 pdf2image 将 PDF 转换为图片
-                convertPdfToImages(inputPath, tempDir, imagePaths);
+                convertPdfToImages(inputPath, tempDir, imagePaths, expectedPages);
                 log.info("PDF 拆分完成，共得到 {} 页图片", imagePaths.size());
 
                 // 检查并提取已有文本层，避免 OCR
@@ -234,21 +229,13 @@ public class DualLayerOfdConverter {
                     exporter.export();
                 }
 
-                // 2. 依次读取导出的页面图片（从 0 开始自增）
-                int pageIndex = 0;
-                while (true) {
-                    File pageImg = new File(tempDir, pageIndex + ".png");
-                    if (pageImg.exists()) {
-                        imagePaths.add(pageImg.getAbsolutePath());
-                        pageIndex++;
-                    } else {
-                        break;
-                    }
-                }
+                // 按页号顺序收集并与源页数核对，缺页明确报错而非静默截断
+                imagePaths.addAll(collectOfdPageImages(new File(tempDir), expectedPages));
                 log.info("OFD 拆分完成，共得到 {} 页图片", imagePaths.size());
             } else if (isImageFile(inputPath)) {
                 log.info("输入为图片，直接使用进行双层 OFD 转化");
-                imagePaths.add(inputPath);
+                // 多页 TIFF 逐帧拆出（顺序即帧序），单帧图片原样使用
+                imagePaths.addAll(extractImagePages(inputFile, tempDir, expectedPages));
 
                 // 读取图片以获取像素宽高，用于推断 DPI
                 int imgW = 0;
@@ -273,6 +260,10 @@ public class DualLayerOfdConverter {
             if (imagePaths.isEmpty()) {
                 throw new RuntimeException("无可用页面图片进行转换");
             }
+            if (imagePaths.size() != expectedPages) {
+                throw new RuntimeException("页面图片数与源文件页数不一致: 图片 "
+                        + imagePaths.size() + " 页，源文件 " + expectedPages + " 页");
+            }
 
             // 3. 调用本地 OCR 识别或直接解析已有文本层
             com.fasterxml.jackson.databind.JsonNode ocrResult;
@@ -285,13 +276,21 @@ public class DualLayerOfdConverter {
                 ocrResult = recognizeImagesWithConcurrency(ocrClient, imagePaths);
             }
 
+            // OCR/文本层页数必须与页面数一致，否则文字层会错页
+            com.fasterxml.jackson.databind.JsonNode ocrPages = ocrResult.get("pages");
+            if (ocrPages == null || !ocrPages.isArray() || ocrPages.size() != imagePaths.size()) {
+                throw new RuntimeException("OCR 结果页数与源文件页数不一致: OCR "
+                        + (ocrPages == null ? 0 : ocrPages.size()) + " 页，源文件 "
+                        + imagePaths.size() + " 页");
+            }
+
             // 4. 调用 OfdTextLayerAdder 合成双层 OFD
             log.info("调用 OfdTextLayerAdder 写入透明文字层，生成双层OFD, sourceDpi=" + sourceDpi);
             try {
                 OfdTextLayerAdder.createDualLayerOfdFromOcr(
                     imagePaths.toArray(new String[0]),
                     ocrResult.toString(),
-                    outputPath,
+                    tempOutput.toString(),
                     sourceDpi
                 );
             } catch (Exception e) {
@@ -309,8 +308,12 @@ public class DualLayerOfdConverter {
             }
 
 
+            validateAndPublish(tempOutput, outputPath, expectedPages);
             log.info("双层 OFD 转换成功: {}", outputPath);
 
+        } catch (Exception e) {
+            deleteQuietly(tempOutput);
+            throw e;
         } finally {
             // 清理临时目录
             DualLayerPdfConverter.deleteDirectory(new File(tempDir));
@@ -341,10 +344,9 @@ public class DualLayerOfdConverter {
      * @param imagePaths 输出图片路径列表（会被填充）
      * @throws Exception 转换失败时抛出异常
      */
-    private static void convertPdfToImages(String pdfPath, String outputDir, List<String> imagePaths) throws Exception {
-        log.info("开始 PDF 转图片: {} -> {}", pdfPath, outputDir);
-
-        // 检查输入文件
+    private static void convertPdfToImages(String pdfPath, String outputDir,
+                                           List<String> imagePaths, int expectedPages) throws Exception {
+        log.info("开始 PDF 转图片: {} -> {} (期望 {} 页)", pdfPath, outputDir, expectedPages);
         File pdfFile = new File(pdfPath);
         if (!pdfFile.exists()) {
             throw new FileNotFoundException("PDF文件不存在: " + pdfPath);
@@ -352,96 +354,362 @@ public class DualLayerOfdConverter {
         if (!pdfFile.canRead()) {
             throw new IOException("无法读取PDF文件，请检查文件权限: " + pdfPath);
         }
+        File outDir = new File(outputDir);
+        if (!outDir.exists() && !outDir.mkdirs()) {
+            throw new IOException("无法创建 PDF 转图片临时目录: " + outputDir);
+        }
 
         String pythonPath = getPythonPath();
-
-        // 检查是否安装了 pdf2image
         String[] checkCmd = {pythonPath, "-c", "import pdf2image; print('OK')"};
         ProcessBuilder checkPb = new ProcessBuilder(checkCmd);
         checkPb.redirectErrorStream(true);
-
         try {
             Process checkProcess = checkPb.start();
             int exitCode = waitForProcess(checkProcess, 10, "检查pdf2image安装");
             String output = readStream(checkProcess.getInputStream());
-
             if (exitCode != 0 || !output.contains("OK")) {
                 throw new IOException("pdf2image 未安装。请运行: pip install pdf2image");
             }
+        } catch (IOException e) {
+            throw e;
         } catch (Exception e) {
-            throw new IOException("检查 pdf2image 失败: " + e.getMessage());
+            throw new IOException("检查 pdf2image 失败: " + e.getMessage(), e);
         }
 
-        // 构建 pdf2image 命令（通过 sys.argv 传参，避免路径特殊字符转义异常）
+        // 固定输出前缀 page，产物为 page-01.png / page-001.png 等；
+        // 旧实现不打印 paths_only 结果、回退到目录扫描且不排序，页序不可靠。
         List<String> command = new ArrayList<>();
         command.add(pythonPath);
         command.add("-c");
         command.add("import sys, pdf2image\n" +
-                    "pdf2image.convert_from_path(sys.argv[1], dpi=int(sys.argv[2]), output_folder=sys.argv[3], fmt='png', paths_only=True)");
+                    "pdf2image.convert_from_path(sys.argv[1], dpi=int(sys.argv[2]), "
+                    + "output_folder=sys.argv[3], output_file='page', fmt='png', paths_only=True)");
         command.add(pdfPath);
         command.add(String.valueOf(PDF_EXTRACT_DPI));
         command.add(outputDir);
 
-        log.debug("PDF转图片命令: {}", command);
-
         ProcessBuilder pb = new ProcessBuilder(command);
         pb.redirectErrorStream(true);
-
         Process process = null;
-        BufferedReader br = null;
-
         try {
             process = pb.start();
-            br = new BufferedReader(new InputStreamReader(process.getInputStream(), "UTF-8"));
-
-            String line;
-            StringBuilder output = new StringBuilder();
-            while ((line = br.readLine()) != null) {
-                output.append(line).append("\n");
-            }
-
-            int exitCode = waitForProcess(process, 120, "PDF转图片");
+            // 后台线程读输出，主线程带超时等待，避免进程挂死时读流无限阻塞
+            final StringBuilder outputBuf = new StringBuilder();
+            final Process running = process;
+            Thread reader = new Thread(() -> {
+                try {
+                    outputBuf.append(readStream(running.getInputStream()));
+                } catch (IOException ignored) {
+                    // 进程被强制终止时读流异常，忽略
+                }
+            }, "ofd-pdf2image-reader");
+            reader.setDaemon(true);
+            reader.start();
+            // 超时随页数放大，避免大文档被固定 120 秒误杀
+            int timeoutSec = (int) Math.min(3600, 120L + Math.max(0, expectedPages) * 2L);
+            int exitCode = waitForProcess(process, timeoutSec, "PDF转图片");
+            reader.join(5000);
+            String output = outputBuf.toString();
             if (exitCode != 0) {
                 log.error("PDF转图片失败，退出码: {}, 输出: {}", exitCode, output);
-                throw new RuntimeException("PDF转图片失败，退出码: " + exitCode + ", 错误信息: " + output);
+                throw new RuntimeException("PDF转图片失败（PDF 可能已加密或损坏），退出码: "
+                        + exitCode + ", 错误信息: " + output);
             }
-
-            // 解析输出中的图片路径
-            String[] lines = output.toString().split("[\\[\\]\\']");
-            for (String lineItem : lines) {
-                lineItem = lineItem.trim();
-                if (lineItem.startsWith("'") && lineItem.endsWith("'")) {
-                    String imagePath = lineItem.substring(1, lineItem.length() - 1);
-                    if (!imagePath.isEmpty()) {
-                        imagePaths.add(imagePath);
-                    }
-                }
-            }
-
-            // 如果没有解析到路径，尝试扫描目录
-            if (imagePaths.isEmpty()) {
-                File dir = new File(outputDir);
-                File[] files = dir.listFiles((d, name) -> name.endsWith(".png"));
-                if (files != null) {
-                    for (File file : files) {
-                        imagePaths.add(file.getAbsolutePath());
-                    }
-                }
-            }
-
-            if (imagePaths.isEmpty()) {
-                throw new RuntimeException("PDF转图片失败：未能生成任何图片文件，请检查PDF文件是否损坏");
-            }
-
-            log.info("PDF 转 {} 页图片成功", imagePaths.size());
-
+            imagePaths.addAll(collectNumberedPageImages(outDir, "page", expectedPages));
+            log.info("PDF 转 {} 页图片成功（已按页号排序核对）", imagePaths.size());
         } finally {
-            if (br != null) {
-                try { br.close(); } catch (IOException e) { /* ignore */ }
-            }
             if (process != null && process.isAlive()) {
                 process.destroyForcibly();
             }
+        }
+    }
+
+    /**
+     * 按文件名尾部页号数值排序收集页面图片，并核对页号连续、总数与期望一致。
+     * 目录扫描顺序在各文件系统上不保证，绝不能直接当页序用。
+     */
+    static List<String> collectNumberedPageImages(File dir, String prefix, int expectedPages)
+            throws IOException {
+        File[] files = dir.listFiles((d, name) ->
+                name.startsWith(prefix) && name.toLowerCase().endsWith(".png"));
+        java.util.TreeMap<Integer, File> byPage = new java.util.TreeMap<>();
+        if (files != null) {
+            java.util.regex.Pattern pattern =
+                    java.util.regex.Pattern.compile("-(\\d+)\\.png$", java.util.regex.Pattern.CASE_INSENSITIVE);
+            for (File f : files) {
+                java.util.regex.Matcher m = pattern.matcher(f.getName());
+                if (!m.find()) {
+                    throw new IOException("PDF 转图片产物命名异常，无法确定页序: " + f.getName());
+                }
+                int pageNo = Integer.parseInt(m.group(1));
+                if (byPage.put(pageNo, f) != null) {
+                    throw new IOException("PDF 转图片产物页号重复: 第 " + pageNo + " 页");
+                }
+            }
+        }
+        if (byPage.isEmpty()) {
+            throw new IOException("PDF转图片失败：未能生成任何图片文件，请检查PDF文件是否损坏");
+        }
+        if (expectedPages > 0 && byPage.size() != expectedPages) {
+            throw new IOException("PDF 转图片页数与源文件不一致: 生成 " + byPage.size()
+                    + " 页，源文件 " + expectedPages + " 页");
+        }
+        List<String> result = new ArrayList<>();
+        int expect = byPage.firstKey();
+        // pdftoppm 页号从 1 起；若从 0 起同样要求连续
+        if (expect != 0 && expect != 1) {
+            throw new IOException("PDF 转图片产物起始页号异常: " + expect);
+        }
+        for (java.util.Map.Entry<Integer, File> e : byPage.entrySet()) {
+            if (e.getKey() != expect) {
+                throw new IOException("PDF 转图片产物缺页: 缺第 " + expect + " 页");
+            }
+            if (e.getValue().length() == 0) {
+                throw new IOException("PDF 转图片产物为空文件: " + e.getValue().getName());
+            }
+            result.add(e.getValue().getAbsolutePath());
+            expect++;
+        }
+        return result;
+    }
+
+    /** OFD ImageExporter 产物为 0.png、1.png…，按序号收集并核对总数/连续性 */
+    static List<String> collectOfdPageImages(File dir, int expectedPages) throws IOException {
+        List<String> result = new ArrayList<>();
+        for (int i = 0; i < expectedPages; i++) {
+            File pageImg = new File(dir, i + ".png");
+            if (!pageImg.isFile() || pageImg.length() == 0) {
+                throw new IOException("OFD 拆页失败: 缺第 " + (i + 1) + " 页图片"
+                        + "（源文件共 " + expectedPages + " 页，OFD 可能已损坏）");
+            }
+            result.add(pageImg.getAbsolutePath());
+        }
+        File extra = new File(dir, expectedPages + ".png");
+        if (extra.isFile()) {
+            throw new IOException("OFD 拆页页数与源文件不一致: 拆出多于 " + expectedPages + " 页");
+        }
+        return result;
+    }
+
+    /**
+     * 输入预检：存在/可读/非空、类型、加密、零页、损坏、页数上限。
+     * 返回源文件页数（图片为帧数），供产物页数核对。
+     */
+    static int preflightInput(File inputFile) throws Exception {
+        if (!inputFile.exists()) {
+            throw new FileNotFoundException("输入文件不存在: " + inputFile.getPath()
+                    + " (绝对路径: " + inputFile.getAbsolutePath() + ")");
+        }
+        if (!inputFile.isFile() || !inputFile.canRead()) {
+            throw new IOException("无法读取输入文件，请检查文件权限: " + inputFile.getPath());
+        }
+        if (inputFile.length() == 0) {
+            throw new IOException("输入文件为空（0 字节），无法转换: " + inputFile.getName());
+        }
+        String ext = getFileExtension(inputFile.getName()).toLowerCase();
+        int pages;
+        if ("pdf".equals(ext)) {
+            pages = preflightPdf(inputFile);
+        } else if ("ofd".equals(ext)) {
+            try {
+                pages = OfdValidator.validate(inputFile.toPath(), 0);
+            } catch (IOException e) {
+                throw new IOException("OFD 文件损坏或结构不完整，无法转换: "
+                        + inputFile.getName() + " - " + e.getMessage(), e);
+            }
+        } else if (isImageFile(inputFile.getName())) {
+            pages = preflightImage(inputFile);
+        } else {
+            throw new IllegalArgumentException("不支持的输入文件类型: " + ext
+                    + "。仅支持 PDF、OFD 和图片文件（Office 文档请先经 LibreOffice 转 PDF）");
+        }
+        if (pages <= 0) {
+            throw new IOException("输入文件没有可转换的页面（零页）: " + inputFile.getName());
+        }
+        if (pages > maxPages()) {
+            throw new IOException("输入文件页数 " + pages + " 超过单次 OFD 转换上限 "
+                    + maxPages() + " 页，请拆分后分批转换"
+                    + "（上限可用 -Dpdfutil.ofd.maxPages 调整）: " + inputFile.getName());
+        }
+        return pages;
+    }
+
+    private static int preflightPdf(File pdfFile) throws IOException {
+        try (org.apache.pdfbox.pdmodel.PDDocument doc =
+                     org.apache.pdfbox.pdmodel.PDDocument.load(pdfFile)) {
+            if (doc.isEncrypted()) {
+                throw new IOException("PDF 已加密，无法转换 OFD，请先解密后再转换: "
+                        + pdfFile.getName());
+            }
+            return doc.getNumberOfPages();
+        } catch (org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException e) {
+            throw new IOException("PDF 已加密（需要打开密码），无法转换 OFD，请先解密后再转换: "
+                    + pdfFile.getName(), e);
+        } catch (IOException e) {
+            if (e.getMessage() != null && e.getMessage().contains("已加密")) {
+                throw e;
+            }
+            throw new IOException("PDF 文件损坏或格式不正确，无法转换: "
+                    + pdfFile.getName() + " - " + e.getMessage(), e);
+        }
+    }
+
+    private static int preflightImage(File imageFile) throws IOException {
+        try (javax.imageio.stream.ImageInputStream iis =
+                     javax.imageio.ImageIO.createImageInputStream(imageFile)) {
+            if (iis == null) {
+                throw new IOException("图片文件损坏或格式不受支持: " + imageFile.getName());
+            }
+            java.util.Iterator<javax.imageio.ImageReader> readers =
+                    javax.imageio.ImageIO.getImageReaders(iis);
+            if (!readers.hasNext()) {
+                throw new IOException("图片文件损坏或格式不受支持: " + imageFile.getName());
+            }
+            javax.imageio.ImageReader reader = readers.next();
+            try {
+                reader.setInput(iis, false, true);
+                int frames = Math.max(1, reader.getNumImages(true));
+                for (int i = 0; i < frames; i++) {
+                    long w = reader.getWidth(i);
+                    long h = reader.getHeight(i);
+                    if (w <= 0 || h <= 0) {
+                        throw new IOException("图片尺寸异常（第 " + (i + 1) + " 页）: "
+                                + imageFile.getName());
+                    }
+                    if (w * h > MAX_IMAGE_PIXELS) {
+                        throw new IOException("图片像素过大（" + w + "x" + h
+                                + "，超过上限），请缩小后重试: " + imageFile.getName());
+                    }
+                }
+                return frames;
+            } finally {
+                reader.dispose();
+            }
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException("图片文件损坏或格式不受支持: " + imageFile.getName()
+                    + " - " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 单帧图片原样返回；多页 TIFF 逐帧拆为 PNG（帧序即页序），
+     * 避免旧实现只取第一页、其余页静默丢失。
+     */
+    static List<String> extractImagePages(File imageFile, String tempDir, int expectedPages)
+            throws IOException {
+        List<String> result = new ArrayList<>();
+        if (expectedPages <= 1) {
+            result.add(imageFile.getAbsolutePath());
+            return result;
+        }
+        try (javax.imageio.stream.ImageInputStream iis =
+                     javax.imageio.ImageIO.createImageInputStream(imageFile)) {
+            java.util.Iterator<javax.imageio.ImageReader> readers =
+                    javax.imageio.ImageIO.getImageReaders(iis);
+            if (!readers.hasNext()) {
+                throw new IOException("图片文件损坏或格式不受支持: " + imageFile.getName());
+            }
+            javax.imageio.ImageReader reader = readers.next();
+            try {
+                reader.setInput(iis, false, true);
+                for (int i = 0; i < expectedPages; i++) {
+                    java.awt.image.BufferedImage frame = reader.read(i);
+                    if (frame == null) {
+                        throw new IOException("多页图片第 " + (i + 1) + " 页读取失败: "
+                                + imageFile.getName());
+                    }
+                    File out = new File(tempDir, "image_page_" + i + ".png");
+                    try {
+                        if (!javax.imageio.ImageIO.write(frame, "png", out)) {
+                            throw new IOException("多页图片第 " + (i + 1) + " 页写出失败");
+                        }
+                    } finally {
+                        frame.flush();
+                    }
+                    result.add(out.getAbsolutePath());
+                }
+            } finally {
+                reader.dispose();
+            }
+        }
+        return result;
+    }
+
+    /**
+     * 准备同目录临时输出路径：先验证输出目录可写（真实探针文件），
+     * 转换先写临时文件，校验通过再原子替换正式输出；
+     * 失败只删半成品，不动已有的正式输出，也不会覆盖源文件。
+     */
+    static Path prepareTempOutput(File inputFile, String outputPath) throws IOException {
+        Path output = Paths.get(outputPath).toAbsolutePath().normalize();
+        if (Files.isDirectory(output)) {
+            throw new IOException("输出路径是目录，不是文件: " + outputPath);
+        }
+        if (inputFile != null
+                && output.equals(inputFile.getAbsoluteFile().toPath().normalize())) {
+            throw new IOException("输出路径与输入文件相同，已拒绝以免覆盖源文件: " + outputPath);
+        }
+        Path parent = output.getParent();
+        if (parent == null) {
+            throw new IOException("输出路径不合法: " + outputPath);
+        }
+        try {
+            Files.createDirectories(parent);
+        } catch (IOException e) {
+            throw new IOException("输出目录创建失败（请检查路径与权限）: " + parent
+                    + " - " + e.getMessage(), e);
+        }
+        if (!Files.isDirectory(parent)) {
+            throw new IOException("输出目录不是目录: " + parent);
+        }
+        Path probe = null;
+        try {
+            probe = Files.createTempFile(parent, ".ofd-write-probe-", ".tmp");
+        } catch (IOException e) {
+            throw new IOException("输出目录不可写，请检查权限或更换输出目录: " + parent
+                    + " - " + e.getMessage(), e);
+        } finally {
+            deleteQuietly(probe);
+        }
+        String name = output.getFileName().toString();
+        return parent.resolve("." + name + ".tmp-"
+                + java.util.UUID.randomUUID().toString().replace("-", "") + ".ofd");
+    }
+
+    /** 校验临时产物并原子落到正式输出；校验/落盘失败删半成品并抛错 */
+    static void validateAndPublish(Path tempOutput, String outputPath, int expectedPages)
+            throws IOException {
+        try {
+            OfdValidator.validate(tempOutput, expectedPages);
+        } catch (IOException e) {
+            deleteQuietly(tempOutput);
+            throw new IOException("OFD 产物校验失败，已删除损坏产物: " + e.getMessage(), e);
+        }
+        Path output = Paths.get(outputPath).toAbsolutePath().normalize();
+        try {
+            try {
+                Files.move(tempOutput, output,
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                Files.move(tempOutput, output, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            deleteQuietly(tempOutput);
+            throw new IOException("OFD 产物写入输出路径失败（请检查输出目录权限/磁盘空间）: "
+                    + outputPath + " - " + e.getMessage(), e);
+        }
+    }
+
+    static void deleteQuietly(Path path) {
+        if (path == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(path);
+        } catch (IOException e) {
+            log.warn("删除临时/半成品文件失败: {}", path, e);
         }
     }
 
@@ -640,7 +908,8 @@ public class DualLayerOfdConverter {
         log.info("合并OCR结果完成: 总页数={}, 识别页数={}", totalImages, totalRecognized);
 
         if (totalRecognized != totalImages) {
-            log.warn("识别页数({})与输入页数({})不匹配", totalRecognized, totalImages);
+            throw new RuntimeException("OCR 识别页数与输入页数不一致: OCR " + totalRecognized
+                    + " 页，输入 " + totalImages + " 页");
         }
 
         return mergedResult;
@@ -816,20 +1085,36 @@ public class DualLayerOfdConverter {
      * @param outputPath 输出合并的双层 OFD 路径
      */
     public static void convertToMergedOfd(String[] inputPaths, String outputPath) throws Exception {
-        log.info("开始合并OFD转换: 输入文件数={} -> {}", inputPaths.length, outputPath);
-
         if (inputPaths == null || inputPaths.length == 0) {
             throw new IllegalArgumentException("输入文件路径不能为空");
         }
         if (outputPath == null || outputPath.trim().isEmpty()) {
             throw new IllegalArgumentException("输出文件路径不能为空");
         }
+        log.info("开始合并OFD转换: 输入文件数={} -> {}", inputPaths.length, outputPath);
 
-        // 确保输出目录存在
-        File outputFile = new File(outputPath);
-        File outputDir = outputFile.getParentFile();
-        if (outputDir != null && !outputDir.exists()) {
-            outputDir.mkdirs();
+        // 先预检全部输入（加密/损坏/零页/不支持明确报错，不再静默跳过导致合并缺页），
+        // 并核对累计页数上限；输入顺序即合并页序，全程保持。
+        int[] filePages = new int[inputPaths.length];
+        int expectedTotalPages = 0;
+        for (int i = 0; i < inputPaths.length; i++) {
+            if (inputPaths[i] == null || inputPaths[i].trim().isEmpty()) {
+                throw new IllegalArgumentException("第 " + (i + 1) + " 个输入文件路径为空");
+            }
+            filePages[i] = preflightInput(new File(inputPaths[i]));
+            expectedTotalPages += filePages[i];
+            if (expectedTotalPages > maxPages()) {
+                throw new IOException("合并总页数超过单次 OFD 转换上限 " + maxPages()
+                        + " 页，请拆分后分批合并（上限可用 -Dpdfutil.ofd.maxPages 调整）");
+            }
+        }
+        Path tempOutput = prepareTempOutput(null, outputPath);
+        for (String inputPath : inputPaths) {
+            if (Paths.get(outputPath).toAbsolutePath().normalize()
+                    .equals(new File(inputPath).getAbsoluteFile().toPath().normalize())) {
+                deleteQuietly(tempOutput);
+                throw new IOException("输出路径与输入文件相同，已拒绝以免覆盖源文件: " + outputPath);
+            }
         }
 
         // 创建唯一的临时目录存放拆分出的图片（使用UUID确保唯一性）
@@ -847,14 +1132,7 @@ public class DualLayerOfdConverter {
             int fileIndex = 0;
             for (String inputPath : inputPaths) {
                 File inputFile = new File(inputPath);
-                if (!inputFile.exists()) {
-                    log.warn("输入文件不存在，跳过: {}", inputPath);
-                    continue;
-                }
-                if (!inputFile.canRead()) {
-                    log.warn("无法读取输入文件，跳过: {}", inputPath);
-                    continue;
-                }
+                int thisFilePages = filePages[fileIndex];
 
                 String ext = getFileExtension(inputPath).toLowerCase();
                 boolean isOfd = "ofd".equals(ext);
@@ -878,7 +1156,14 @@ public class DualLayerOfdConverter {
                             ocrResultStr = extractPdfTextLayerToJson(inputPath, sourceDpi);
                             com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
                             pdfJsonRoot = mapper.readTree(ocrResultStr);
-                            log.info("文本层坐标提取成功");
+                            if (pdfJsonRoot.get("pages") == null
+                                    || pdfJsonRoot.get("pages").size() != thisFilePages) {
+                                log.warn("PDF 文本层页数与源页数不一致，降级为 OCR 识别");
+                                hasExistingText = false;
+                                pdfJsonRoot = null;
+                            } else {
+                                log.info("文本层坐标提取成功");
+                            }
                         } catch (Exception e) {
                             log.error("直接提取 PDF 文本层坐标失败，将降级为 OCR 识别", e);
                             hasExistingText = false;
@@ -887,7 +1172,7 @@ public class DualLayerOfdConverter {
 
                     // 将 PDF 转换为图片
                     List<String> pdfImages = new ArrayList<>();
-                    convertPdfToImages(inputPath, tempDir + "/pdf_" + fileIndex, pdfImages);
+                    convertPdfToImages(inputPath, tempDir + "/pdf_" + fileIndex, pdfImages, thisFilePages);
 
                     // 重命名为唯一名称以避免 OFDRW Canvas drawImage 资源命名冲突 (FileAlreadyExistsException)
                     List<String> uniquePdfImages = new ArrayList<>();
@@ -926,42 +1211,37 @@ public class DualLayerOfdConverter {
                         exporter.export();
                     }
 
-                    // 读取导出的页面图片并重命名为全局唯一名称，避免 OFDRW Canvas drawImage 资源冲突
-                    int pageIndex = 0;
-                    while (true) {
-                        File pageImg = new File(ofdTempDir, pageIndex + ".png");
-                        if (pageImg.exists()) {
-                            File destFile = new File(tempDir, "merge_page_" + allImagePaths.size() + ".png");
-                            if (pageImg.renameTo(destFile)) {
-                                allImagePaths.add(destFile.getAbsolutePath());
-                            } else {
-                                allImagePaths.add(pageImg.getAbsolutePath());
-                            }
-                            allDpis.add((float) OFD_EXTRACT_DPI);
-                            hasExistingTextList.add(false);
-                            pageTextLayers.add(null);
-                            pageIndex++;
+                    // 按页号收集核对后重命名为全局唯一名称，避免 OFDRW 资源冲突
+                    List<String> ofdImages = collectOfdPageImages(new File(ofdTempDir), thisFilePages);
+                    for (String imgPath : ofdImages) {
+                        File pageImg = new File(imgPath);
+                        File destFile = new File(tempDir, "merge_page_" + allImagePaths.size() + ".png");
+                        if (pageImg.renameTo(destFile)) {
+                            allImagePaths.add(destFile.getAbsolutePath());
                         } else {
-                            break;
+                            allImagePaths.add(pageImg.getAbsolutePath());
                         }
+                        allDpis.add((float) OFD_EXTRACT_DPI);
+                        hasExistingTextList.add(false);
+                        pageTextLayers.add(null);
                     }
-
-                    log.info("OFD 拆分完成，共得到 {} 页图片", pageIndex);
+                    log.info("OFD 拆分完成，共得到 {} 页图片", ofdImages.size());
                 } else if (isImage) {
                     log.info("处理文件 {}/{}: 图片直接使用", fileIndex + 1, inputPaths.length);
                     
-                    // 复制并重命名到临时目录，避免 OFDRW Canvas drawImage 资源名称冲突
-                    String imgExt = getFileExtension(inputPath);
-                    if (imgExt.isEmpty()) {
-                        imgExt = "png";
-                    }
-                    File destFile = new File(tempDir, "merge_page_" + allImagePaths.size() + "." + imgExt);
-                    try {
-                        java.nio.file.Files.copy(Paths.get(inputPath), Paths.get(destFile.getAbsolutePath()), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    // 多页 TIFF 逐帧拆出；复制并重命名到临时目录，避免资源名称冲突
+                    String imgTempDir = tempDir + "/img_" + fileIndex;
+                    new File(imgTempDir).mkdirs();
+                    List<String> framePaths = extractImagePages(inputFile, imgTempDir, thisFilePages);
+                    for (String framePath : framePaths) {
+                        String imgExt = getFileExtension(framePath);
+                        if (imgExt.isEmpty()) {
+                            imgExt = "png";
+                        }
+                        File destFile = new File(tempDir, "merge_page_" + allImagePaths.size() + "." + imgExt);
+                        Files.copy(Paths.get(framePath), destFile.toPath(),
+                                StandardCopyOption.REPLACE_EXISTING);
                         allImagePaths.add(destFile.getAbsolutePath());
-                    } catch (Exception e) {
-                        log.warn("复制图片失败，直接使用原图片路径: {}", inputPath, e);
-                        allImagePaths.add(inputPath);
                     }
 
                     // 读取图片以获取像素宽高，用于推断 DPI
@@ -981,11 +1261,14 @@ public class DualLayerOfdConverter {
                     sourceDpi = DualLayerPdfConverter.detectImageDpi(inputPath, imgW, imgH);
                     log.info("图片输入，检测/推断出的 DPI 为: {}", sourceDpi);
 
-                    allDpis.add(sourceDpi);
-                    hasExistingTextList.add(false);
-                    pageTextLayers.add(null);
+                    for (int i = 0; i < thisFilePages; i++) {
+                        allDpis.add(sourceDpi);
+                        hasExistingTextList.add(false);
+                        pageTextLayers.add(null);
+                    }
                 } else {
-                    log.warn("不支持的输入文件类型，跳过: {}", inputPath);
+                    throw new IllegalArgumentException("不支持的输入文件类型: " + ext
+                            + "。仅支持 PDF、OFD 和图片文件");
                 }
 
                 fileIndex++;
@@ -993,6 +1276,12 @@ public class DualLayerOfdConverter {
 
             if (allImagePaths.isEmpty()) {
                 throw new RuntimeException("无可用页面图片进行合并转换");
+            }
+            if (allImagePaths.size() != expectedTotalPages
+                    || allDpis.size() != expectedTotalPages
+                    || hasExistingTextList.size() != expectedTotalPages) {
+                throw new RuntimeException("合并页面数与源文件总页数不一致: 页面 "
+                        + allImagePaths.size() + "，源文件共 " + expectedTotalPages + " 页");
             }
 
             log.info("所有输入文件处理完成，共得到 {} 页图片", allImagePaths.size());
@@ -1044,17 +1333,26 @@ public class DualLayerOfdConverter {
                     try {
                         com.fasterxml.jackson.databind.JsonNode batchResult = ocrClient.recognizeImages(batchImages);
                         com.fasterxml.jackson.databind.JsonNode batchPages = batchResult.get("pages");
-
-                        if (batchPages != null && batchPages.isArray()) {
-                            for (com.fasterxml.jackson.databind.JsonNode page : batchPages) {
-                                int originalIdx = ocrImageIndices.get(ocrResultIdx++);
-                                allPages.set(originalIdx, page);
-                            }
+                        if (batchPages == null || !batchPages.isArray()
+                                || batchPages.size() != batchImages.size()) {
+                            throw new RuntimeException("OCR 结果页数与本批页面数不一致: OCR "
+                                    + (batchPages == null ? 0 : batchPages.size())
+                                    + " 页，本批 " + batchImages.size() + " 页");
+                        }
+                        for (com.fasterxml.jackson.databind.JsonNode page : batchPages) {
+                            int originalIdx = ocrImageIndices.get(ocrResultIdx++);
+                            allPages.set(originalIdx, page);
                         }
                     } catch (Exception e) {
                         log.error("第{}批OCR识别失败: {}", batchIdx + 1, e.getMessage(), e);
                         throw new RuntimeException("第" + (batchIdx + 1) + "批OCR识别失败: " + e.getMessage(), e);
                     }
+                }
+            }
+
+            for (int i = 0; i < totalImages; i++) {
+                if (allPages.get(i) == null || allPages.get(i).isNull()) {
+                    throw new RuntimeException("第 " + (i + 1) + " 页缺少文字层数据，合并中止");
                 }
             }
 
@@ -1076,7 +1374,7 @@ public class DualLayerOfdConverter {
                 OfdTextLayerAdder.createDualLayerOfdFromOcr(
                     allImagePaths.toArray(new String[0]),
                     mergedResult.toString(),
-                    outputPath,
+                    tempOutput.toString(),
                     dpisArray
                 );
             } catch (Exception e) {
@@ -1092,8 +1390,12 @@ public class DualLayerOfdConverter {
                 throw new RuntimeException("合并OFD合成过程失败：" + errorMessage, e);
             }
 
+            validateAndPublish(tempOutput, outputPath, expectedTotalPages);
             log.info("合并 OFD 转换成功: {} (共{}页)", outputPath, allImagePaths.size());
 
+        } catch (Exception e) {
+            deleteQuietly(tempOutput);
+            throw e;
         } finally {
             // 清理临时目录
             DualLayerPdfConverter.deleteDirectory(new File(tempDir));

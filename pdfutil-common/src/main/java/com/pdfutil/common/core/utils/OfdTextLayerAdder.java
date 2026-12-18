@@ -38,7 +38,17 @@ public class OfdTextLayerAdder {
      * @param outputPath   单层 OFD 输出路径
      * @param sourceDpi    拆图所使用的 DPI 精度
      */
+    /** DPI 异常值（<=0、NaN、过小/过大）统一回退，避免页面物理尺寸离谱 */
+    static float sanitizeDpi(float dpi) {
+        if (!Float.isFinite(dpi) || dpi < 36f || dpi > 1200f) {
+            log.warn("图片 DPI 异常: {}，回退为 200", dpi);
+            return 200.0f;
+        }
+        return dpi;
+    }
+
     public static void createSingleLayerOfdFromImages(String[] imagePaths, String outputPath, float sourceDpi) throws Exception {
+        sourceDpi = sanitizeDpi(sourceDpi);
         log.info("从图片创建单层OFD: pages={}, sourceDpi={}", imagePaths.length, sourceDpi);
 
         int pageCount = imagePaths.length;
@@ -121,7 +131,7 @@ public class OfdTextLayerAdder {
             for (int pageIndex = 0; pageIndex < pageCount; pageIndex++) {
                 String imgPath = imagePaths[pageIndex];
                 float rawDpi = sourceDpis[pageIndex];
-                final float pageDpi = rawDpi <= 0 ? 200.0f : rawDpi;
+                final float pageDpi = sanitizeDpi(rawDpi);
                 JsonNode pageData = (pages != null && pages.isArray() && pageIndex < pages.size()) ? pages.get(pageIndex) : null;
 
                 // 1. 获取图片尺寸（优先元数据读取，避免全量解码位图导致OOM）
@@ -407,7 +417,7 @@ public class OfdTextLayerAdder {
      * @param sourceDpi    拆图/OCR 所使用的 DPI 精度
      */
     public static void createDualLayerOfdFromOcr(String[] imagePaths, String ocrResult, String outputPath, float sourceDpi) throws Exception {
-        final float finalSourceDpi = sourceDpi <= 0 ? 200.0f : sourceDpi;
+        final float finalSourceDpi = sanitizeDpi(sourceDpi);
         log.info("从图片和OCR结果创建多页双层OFD: pages={}, sourceDpi={}", imagePaths.length, finalSourceDpi);
 
         ObjectMapper mapper = new ObjectMapper();
