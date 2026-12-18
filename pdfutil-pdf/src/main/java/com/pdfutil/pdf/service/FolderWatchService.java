@@ -3,6 +3,7 @@ package com.pdfutil.pdf.service;
 import com.alibaba.fastjson.JSON;
 import com.alibaba.fastjson.JSONArray;
 import com.alibaba.fastjson.JSONObject;
+import com.pdfutil.common.config.PdfUtilConfig;
 import com.pdfutil.common.utils.StringUtils;
 import com.pdfutil.pdf.domain.BatchTask;
 import com.pdfutil.pdf.domain.WatchRule;
@@ -406,14 +407,15 @@ public class FolderWatchService {
         } else {
             rule.setProcessedDir(null);
         }
-        // 目录关系校验：防转换产出被再次监控形成循环
-        if (rule.getOutputDir() != null) {
-            if (samePath(rule.getSourceDir(), rule.getOutputDir())) {
-                throw new IllegalArgumentException("输出目录不能与源目录相同，转换产出会被重复监控");
-            }
-            if (isChild(rule.getSourceDir(), rule.getOutputDir())) {
-                throw new IllegalArgumentException("源目录不能位于输出目录内，请调换或分开两个目录");
-            }
+        // 目录关系校验：防转换产出被再次监控形成循环。
+        // 输出目录留空时任务中心走全局默认输出，同样要按实际生效目录校验/排除，
+        // 否则默认输出在源目录内时产出的 PDF 会被再次监控重复转换。
+        String effectiveOutput = effectiveOutputDir(rule);
+        if (samePath(rule.getSourceDir(), effectiveOutput)) {
+            throw new IllegalArgumentException("输出目录不能与源目录相同，转换产出会被重复监控");
+        }
+        if (isChild(rule.getSourceDir(), effectiveOutput)) {
+            throw new IllegalArgumentException("源目录不能位于输出目录内，请调换或分开两个目录");
         }
         if (rule.getProcessedDir() != null && samePath(rule.getSourceDir(), rule.getProcessedDir())) {
             throw new IllegalArgumentException("已处理目录不能与源目录相同");
@@ -464,7 +466,7 @@ public class FolderWatchService {
         if (home != null && samePath(rule.getSourceDir(), home)) {
             warnings.add("正在监控用户主目录，文件很多时扫描较慢，建议改监控具体业务文件夹");
         }
-        if (rule.getOutputDir() != null && isChild(rule.getOutputDir(), rule.getSourceDir())) {
+        if (isChild(effectiveOutputDir(rule), rule.getSourceDir())) {
             warnings.add("输出目录位于源目录内，已自动排除该子目录防重复转换");
         }
         if ("DELETE".equals(rule.getDisposition())) {
@@ -571,6 +573,15 @@ public class FolderWatchService {
                 persist();
                 return;
             }
+            // 全局默认输出可能在规则创建后才改到源目录内/与源相同，扫描时再拦一次
+            String effectiveOutput = effectiveOutputDir(current);
+            if (samePath(current.getSourceDir(), effectiveOutput)
+                    || isChild(current.getSourceDir(), effectiveOutput)) {
+                current.setLastError("实际输出目录与源目录重叠（" + effectiveOutput
+                        + "），已暂停扫描防重复转换，请调整规则或全局输出目录");
+                persist();
+                return;
+            }
             current.setLastError(null);
             persist();
             rule = current;
@@ -584,7 +595,7 @@ public class FolderWatchService {
             }
         }
         List<File> candidates = new ArrayList<>();
-        collectFiles(rule, source, candidates);
+        collectFiles(rule, source, candidates, manual, now);
         List<File> ready = new ArrayList<>();
         Map<String, String> readyHashes = new HashMap<>();
         for (File file : candidates) {
@@ -701,7 +712,23 @@ public class FolderWatchService {
         log.info("文件夹监控提交任务: rule={}, task={}, 文件数={}", rule.getName(), task.getId(), ready.size());
     }
 
-    private void collectFiles(WatchRule rule, File dir, List<File> out) {
+    /** 实际生效输出目录：规则未填时与任务中心一致，走全局默认输出 */
+    private String effectiveOutputDir(WatchRule rule) {
+        String dir = rule.getOutputDir();
+        if (StringUtils.isEmpty(dir)) {
+            dir = PdfUtilConfig.getPdfOutputDir();
+        }
+        if (StringUtils.isEmpty(dir)) {
+            dir = System.getProperty("user.home") + "/.pdfutil/output";
+        }
+        try {
+            return new File(dir).getCanonicalPath();
+        } catch (IOException e) {
+            return dir;
+        }
+    }
+
+    private void collectFiles(WatchRule rule, File dir, List<File> out, boolean manual, long now) {
         if (out.size() >= 5000) {
             return;
         }
@@ -722,8 +749,8 @@ public class FolderWatchService {
                 if (path == null) {
                     continue;
                 }
-                // 排除输出/已处理子目录，防产出被重复监控
-                if (rule.getOutputDir() != null && isSameOrChild(path, rule.getOutputDir())) {
+                // 排除实际生效的输出/已处理子目录（输出留空时为全局默认输出），防产出被重复监控
+                if (isSameOrChild(path, effectiveOutputDir(rule))) {
                     continue;
                 }
                 if (rule.getProcessedDir() != null && isSameOrChild(path, rule.getProcessedDir())) {
@@ -732,7 +759,7 @@ public class FolderWatchService {
                 if (item.getName().startsWith(".")) {
                     continue;
                 }
-                collectFiles(rule, item, out);
+                collectFiles(rule, item, out, manual, now);
             } else if (item.isFile()) {
                 String name = item.getName();
                 if (name.startsWith(".") || name.startsWith("~$")) {
@@ -748,6 +775,26 @@ public class FolderWatchService {
                 if (rule.getExtensions() != null && !rule.getExtensions().isEmpty()
                         && !rule.getExtensions().contains(ext)) {
                     continue;
+                }
+                // 已终态/退避中的文件不占收集上限：否则前 5000 个已完成文件
+                // 每轮都占满名额，后面的子目录永远扫不到（饿死）。
+                // 上限只约束本轮可处理候选，处理完一批下一轮自然推进到后面。
+                String path = canonical(item);
+                if (path != null) {
+                    WatchRule.ProcessedEntry entry;
+                    synchronized (lock) {
+                        entry = processed.get(key(rule.getId(), path));
+                    }
+                    if (entry != null && entry.getSize() == item.length()
+                            && entry.getMtime() == item.lastModified()
+                            && ("DONE".equals(entry.getStatus())
+                            || "DONE_DISPOSITION_FAILED".equals(entry.getStatus())
+                            || "FAILED_FINAL".equals(entry.getStatus())
+                            || "SUBMITTED".equals(entry.getStatus())
+                            || ("FAILED".equals(entry.getStatus())
+                                    && entry.getNextRetryAt() > now && !manual))) {
+                        continue;
+                    }
                 }
                 out.add(item);
             }
@@ -852,8 +899,12 @@ public class FolderWatchService {
             // PENDING/RUNNING：任务未完成，继续等；任务被暂停/取消时文件停在
             // PENDING，规则不会提交新任务，用户在任务中心继续/取消后此处回收。
             // 取消的任务文件永不执行：识别并转待重试，避免规则永久卡住。
+            // 只回收 PENDING：RUNNING 文件在取消后仍会转换到文件边界才停，
+            // 提前转待重试会让下一轮扫描重复提交、与未结束转换同写一个输出。
+            // 保持 SUBMITTED 等它落到 SUCCESS/FAILED 再由上面分支回收；
+            // 应用重启后 RUNNING 会被任务恢复重置为 PENDING，届时再回收。
             if ("CANCELLED".equals(task.getStatus())
-                    && ("PENDING".equals(item.getStatus()) || "RUNNING".equals(item.getStatus()))) {
+                    && "PENDING".equals(item.getStatus())) {
                 synchronized (lock) {
                     entry.setStatus("FAILED");
                     entry.setNextRetryAt(0);
@@ -892,6 +943,14 @@ public class FolderWatchService {
         // 处置前确认文件还是提交时那一版，期间被替换的新文件不能误删/移
         if (source.length() != entry.getSize() || source.lastModified() != entry.getMtime()) {
             return "源文件在转换期间已被修改，未执行处置，新版本将重新处理";
+        }
+        // 有记录哈希时必须核对哈希：同大小同 mtime 的替换文件靠大小+时间
+        // 识别不出来，不能把未转换的版本移动/删除。超大文件无哈希才退化。
+        if (entry.getHash() != null) {
+            String currentHash = sha256(source);
+            if (currentHash == null || !currentHash.equals(entry.getHash())) {
+                return "源文件内容与提交时不一致（哈希不匹配），未执行处置，新版本将重新处理";
+            }
         }
         try {
             if ("DELETE".equals(rule.getDisposition())) {
