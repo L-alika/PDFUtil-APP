@@ -172,8 +172,17 @@ public class LicenseController {
     @PostMapping("/generate")
     public AjaxResult generateLicenseCode(@RequestBody Map<String, Object> params,
                                           @RequestHeader(value = "X-Admin-Key", required = false) String adminKeyHeader) {
-        String macAddress = (String) params.get("macAddress");
-        Integer expireDays = (Integer) params.getOrDefault("expireDays", 0);
+        String macAddress = params.get("macAddress") instanceof String ? (String) params.get("macAddress") : null;
+        int expireDays;
+        try {
+            Object d = params.getOrDefault("expireDays", 0);
+            expireDays = d instanceof Number ? ((Number) d).intValue() : Integer.parseInt(String.valueOf(d));
+        } catch (Exception e) {
+            return AjaxResult.error("授权有效期不正确");
+        }
+        if (expireDays < 0) {
+            return AjaxResult.error("授权有效期不能为负数（0表示永久）");
+        }
         String adminKey = adminKeyHeader != null ? adminKeyHeader : (String) params.get("adminKey");
 
         if (macAddress == null || macAddress.trim().isEmpty()) {
@@ -209,7 +218,7 @@ public class LicenseController {
             return AjaxResult.error(e.getMessage());
         } catch (Exception e) {
             log.error("生成授权码失败", e);
-            return AjaxResult.error("生成授权码失败: " + e.getMessage());
+            return AjaxResult.error("生成授权码失败，请检查签发私钥配置");
         }
     }
 
