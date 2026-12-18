@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -393,21 +394,54 @@ public class OcrProofreadingService {
         ProcessBuilder pb = new ProcessBuilder(command);
         pb.redirectErrorStream(true);
         Process process = pb.start();
+        // 输出必须并发排空：若先同步读到 EOF 再 waitFor，子进程挂死不关流时
+        // 读循环永不返回，超时强杀永远走不到；反之不读流又会因管道写满死锁。
         StringBuilder output = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                output.append(line).append('\n');
+        Thread drainer = new Thread(() -> {
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    synchronized (output) {
+                        output.append(line).append('\n');
+                    }
+                }
+            } catch (IOException ignored) {
+                // 进程被强杀时流关闭属正常，输出以已读部分为准
             }
-        }
+        }, "rapidocr-output-drainer");
+        drainer.setDaemon(true);
+        drainer.start();
         int timeout = Math.max(300, images.size() * 30);
-        if (!process.waitFor(timeout, TimeUnit.SECONDS)) {
+        boolean finished;
+        try {
+            finished = process.waitFor(timeout, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
             process.destroyForcibly();
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("OCR 被中断");
+        }
+        if (!finished) {
+            process.destroyForcibly();
+            try {
+                process.waitFor(10, TimeUnit.SECONDS);
+                drainer.join(5000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
             throw new IllegalStateException("OCR 超时（" + timeout + " 秒）");
         }
+        try {
+            drainer.join(10000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
         // 进度日志在 stderr（已合并），JSON 为最后一行以 { 开头的内容
-        String[] lines = output.toString().trim().split("\n");
+        String drained;
+        synchronized (output) {
+            drained = output.toString();
+        }
+        String[] lines = drained.trim().split("\n");
         for (int i = lines.length - 1; i >= 0; i--) {
             String candidate = lines[i].trim();
             if (candidate.startsWith("{")) {
@@ -518,6 +552,34 @@ public class OcrProofreadingService {
                     throw new IOException("备份同步到文档存储失败，已中止覆盖，本地备份保留: "
                             + backup.getName());
                 }
+                // 下载走 raw 对象：resolved 选中的是 preview 时，只覆盖 preview
+                // 会让下载仍拿到校对前文件。raw 本身也是 PDF 且与 preview 不是
+                // 同一对象时，raw 也要备份并同步重建结果；raw 是原始
+                // docx/图片时绝不能覆盖（那是源文件）。
+                DocInfo doc = resolved.doc;
+                String bucketRaw = minioStorageService.getMinioProperties().getBucketRaw();
+                String rawObject = doc.getRawStoragePath();
+                boolean syncRaw = "pdf".equalsIgnoreCase(doc.getFileExt())
+                        && rawObject != null && !rawObject.trim().isEmpty()
+                        && rawObject.toLowerCase(Locale.ROOT).endsWith(".pdf")
+                        && !(bucketRaw.equals(resolved.bucket)
+                                && rawObject.equals(resolved.objectName));
+                if (syncRaw) {
+                    String rawBackupObject = siblingObjectName(rawObject, backup.getName());
+                    File rawBackup = new File(tempDir, "raw-backup.pdf");
+                    boolean rawExists = false;
+                    try (InputStream in = minioStorageService.getObjectStream(bucketRaw, rawObject)) {
+                        if (in != null) {
+                            Files.copy(in, rawBackup.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                            rawExists = rawBackup.length() > 0;
+                        }
+                    }
+                    if (rawExists && !minioStorageService.uploadFileStrict(
+                            bucketRaw, rawBackupObject, rawBackup, "application/pdf")) {
+                        throw new IOException("原始 PDF 备份同步到文档存储失败，已中止覆盖，备份: "
+                                + backup.getName());
+                    }
+                }
                 try {
                     moveReplacing(tempOut, pdf);
                 } catch (IOException e) {
@@ -529,6 +591,11 @@ public class OcrProofreadingService {
                         resolved.bucket, resolved.objectName, pdf, "application/pdf")) {
                     throw new IOException("重建文件已写入本地，但同步到文档存储失败，"
                             + "预览/下载可能仍为旧文件，请重试重建；备份: " + backup.getName());
+                }
+                if (syncRaw && !minioStorageService.uploadFileStrict(
+                        bucketRaw, rawObject, pdf, "application/pdf")) {
+                    throw new IOException("预览已更新，但重建文件同步到原始 PDF 对象失败，"
+                            + "下载可能仍为旧文件，请重试重建；备份: " + backup.getName());
                 }
                 // sidecar 随新文件保留（坐标未变）并同步，备份文件不带 sidecar
                 syncSidecarToStorage(resolved.bucket, resolved.objectName, sidecarFile(pdf));
