@@ -34,6 +34,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -94,6 +95,13 @@ public class FolderWatchService {
     private final Map<String, long[]> stability = new ConcurrentHashMap<>();
     private final Map<String, Boolean> scanning = new ConcurrentHashMap<>();
     private ScheduledExecutorService scheduler;
+    /** 监控完成后的自动分类串行执行：一轮回收最多 500 个文件，逐个起平台线程会爆线程；
+     *  单线程池 + 整批提交，队列里只是文件名对。 */
+    private final ExecutorService classifyExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "watch-auto-classify");
+        t.setDaemon(true);
+        return t;
+    });
 
     @PostConstruct
     public void init() {
@@ -121,6 +129,7 @@ public class FolderWatchService {
         if (scheduler != null) {
             scheduler.shutdownNow();
         }
+        classifyExecutor.shutdownNow();
         synchronized (lock) {
             persist();
         }
@@ -829,6 +838,8 @@ public class FolderWatchService {
         }
         Map<String, BatchTask> taskCache = new HashMap<>();
         boolean changed = false;
+        // 本轮成功文件攒成一批再提交自动分类（[输出名, 原始监控名]），不在持锁时做分类 IO
+        List<String[]> classifyBatch = new ArrayList<>();
         for (WatchRule.ProcessedEntry entry : submitted) {
             BatchTask task = taskCache.computeIfAbsent(entry.getTaskId(),
                     id -> batchTaskService.findTask(id));
@@ -880,17 +891,13 @@ public class FolderWatchService {
                         entry.setDispositionAttempts(0);
                         addHistory(rule, entry.getPath(), "DONE",
                                 "转换完成" + dispositionNote(rule));
-                        // 智能分类：监控产物不是库内文档，按文件名找唯一同名文档自动归类
-                        if (classifyService != null) {
-                            String outName = item.getOutputPath() != null
-                                    ? new File(item.getOutputPath()).getName()
-                                    : new File(entry.getPath()).getName();
-                            // 异步执行，避免持 watch 锁做分类 IO 阻塞扫描
-                            Thread t = new Thread(() -> classifyService.autoClassifyByFileName(outName),
-                                    "watch-auto-classify");
-                            t.setDaemon(true);
-                            t.start();
-                        }
+                        // 智能分类：监控产物不是库内文档，按文件名找唯一同名文档自动归类。
+                        // 规则加了前/后缀或改名模式时输出名对不上库内文档名，
+                        // 一并带上原始监控名供零命中时回退匹配。整批在循环后提交。
+                        String outName = item.getOutputPath() != null
+                                ? new File(item.getOutputPath()).getName()
+                                : new File(entry.getPath()).getName();
+                        classifyBatch.add(new String[]{outName, new File(entry.getPath()).getName()});
                     } else if (outcome.sourceChanged) {
                         // 源文件在转换期间被替换：当前文件是未转换的新版本，
                         // 不能记终态 DONE_DISPOSITION_FAILED（扫描会当已完成，
@@ -967,6 +974,11 @@ public class FolderWatchService {
             synchronized (lock) {
                 persist();
             }
+        }
+        // 整批一次提交到单线程池；无自动分类规则时连文档库都不查
+        if (!classifyBatch.isEmpty() && classifyService != null
+                && classifyService.hasAutoClassifyRules()) {
+            classifyExecutor.execute(() -> classifyService.autoClassifyByFileNames(classifyBatch));
         }
     }
 

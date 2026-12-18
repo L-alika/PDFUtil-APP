@@ -79,6 +79,21 @@
         </select>
         <label><input type="checkbox" v-model="form.action.overwriteMetadata" /> 覆盖已有元数据</label>
       </div>
+      <div v-if="selectedTemplate" class="space-y-2">
+        <div class="text-ink-secondary">模板字段填值（留空则用模板默认值；无默认值且留空的字段不写）</div>
+        <div class="grid grid-cols-3 gap-2">
+          <label v-for="f in selectedTemplate.fields" :key="f.key" class="text-xs text-ink-secondary">
+            {{ f.label }}{{ f.required ? ' *' : '' }}
+            <select v-if="f.type === 'ENUM'" v-model="form.action.metadataValues[f.key]" class="mt-0.5 w-full border rounded-lg px-2 py-1.5 text-sm">
+              <option value="">（{{ f.defaultValue ? '默认 ' + f.defaultValue : '不填' }}）</option>
+              <option v-for="o in f.options" :key="o" :value="o">{{ o }}</option>
+            </select>
+            <input v-else v-model="form.action.metadataValues[f.key]" :type="f.type === 'DATE' ? 'date' : 'text'"
+              :placeholder="f.defaultValue ? '默认 ' + f.defaultValue : ''"
+              class="mt-0.5 w-full border rounded-lg px-2 py-1.5 text-sm" />
+          </label>
+        </div>
+      </div>
       <div class="flex gap-2">
         <button class="px-4 py-2 rounded-xl bg-brand-50 text-brand-600 border border-brand-100" :disabled="busy" @click="saveRule">保存规则</button>
         <button class="px-4 py-2 rounded-xl border" @click="form = null">取消</button>
@@ -110,11 +125,13 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import request from '@/utils/request'
 
 const rules = ref([]); const folders = ref([]); const templates = ref([]); const runs = ref([])
 const form = ref(null); const lastRun = ref(null); const message = ref(''); const busy = ref(false)
+const selectedTemplate = computed(() =>
+  form.value ? templates.value.find(t => t.id === form.value.action.templateId) || null : null)
 
 function emptyRule() {
   return { name: '', priority: 100, matchMode: 'ALL', enabled: true, autoClassify: false,
@@ -131,6 +148,8 @@ function actionText(a) {
   if (a.folderId) parts.push('归入文件夹')
   if (a.targetFolderName) parts.push('归入 ' + a.targetFolderName)
   if (a.templateId) parts.push('套模板')
+  const mv = a.metadataValues ? Object.keys(a.metadataValues).length : 0
+  if (mv) parts.push('填元数据 ' + mv + ' 字段')
   if (a.tags) parts.push('标签 ' + a.tags)
   if (a.category) parts.push('门类 ' + a.category)
   if (a.retention) parts.push(a.retention)
@@ -148,10 +167,23 @@ async function loadAll() {
   } catch (e) { message.value = e.message }
 }
 function newRule() { form.value = emptyRule() }
-function editRule(r) { form.value = JSON.parse(JSON.stringify(r)); form.value.action = { ...emptyRule().action, ...form.value.action } }
+function editRule(r) {
+  form.value = JSON.parse(JSON.stringify(r))
+  form.value.action = { ...emptyRule().action, ...form.value.action }
+  if (!form.value.action.metadataValues) form.value.action.metadataValues = {}
+}
 async function saveRule() {
   busy.value = true
   try {
+    // 只存所选模板字段的非空填值：空值留给模板默认值，换模板后的过期字段不带进规则
+    if (selectedTemplate.value) {
+      const values = {}
+      for (const f of selectedTemplate.value.fields) {
+        const v = form.value.action.metadataValues[f.key]
+        if (v != null && String(v).trim() !== '') values[f.key] = v
+      }
+      form.value.action.metadataValues = values
+    }
     await request.post('/pdf/classify/rules', form.value)
     message.value = '规则已保存'; form.value = null; await loadAll()
   } catch (e) { message.value = e.message } finally { busy.value = false }

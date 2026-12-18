@@ -62,7 +62,9 @@ public class ConvertStatsService {
             Event e = new Event();
             e.success = "2".equals(r.getStatus());
             e.finished = true;
-            Date t = r.getCreateTime() != null ? r.getCreateTime() : r.getUpdateTime();
+            // 趋势按完成时间落桶：updateTime 是状态落终态时写入的，回退 createTime。
+            // 优先 createTime 会把跨天/周/月的长转换记到开始那一桶。
+            Date t = r.getUpdateTime() != null ? r.getUpdateTime() : r.getCreateTime();
             e.at = t == null ? 0 : t.getTime();
             e.durationMs = r.getDuration() == null ? 0 : r.getDuration();
             e.mode = r.getConvertType() == null ? "unknown" : r.getConvertType();

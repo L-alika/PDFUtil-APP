@@ -295,14 +295,17 @@ public class ClassifyService {
         return run(req, false, "MANUAL", null);
     }
 
+    /** 是否有启用的自动分类规则；调用方可在查文档库前先问，避免无规则时白扫全库。 */
+    public boolean hasAutoClassifyRules() {
+        synchronized (lock) {
+            return rules.stream().anyMatch(r -> r.enabled && r.autoClassify);
+        }
+    }
+
     /** 新文档入库后自动分类；无命中不记记录，避免日志刷屏。 */
     public void autoClassifyDoc(String docId) {
         try {
-            boolean anyAuto;
-            synchronized (lock) {
-                anyAuto = rules.stream().anyMatch(r -> r.enabled && r.autoClassify);
-            }
-            if (!anyAuto || docId == null) return;
+            if (!hasAutoClassifyRules() || docId == null) return;
             RunRequest req = new RunRequest();
             req.docIds = Collections.singletonList(docId);
             RunRecord rec = run(req, false, "AUTO", Boolean.TRUE);
@@ -315,12 +318,38 @@ public class ClassifyService {
     /** 文件夹监控转换完成后：按输出/源文件名在文档库找唯一同名文档再自动分类（监控产物本身不是库内文档）。 */
     public void autoClassifyByFileName(String fileName) {
         if (!notEmpty(fileName)) return;
-        String stem = stem(fileName);
-        List<DocInfo> hits = docInfoDao.findAll().stream()
-                .filter(d -> stem.equalsIgnoreCase(stem(d.getFileName())))
-                .collect(Collectors.toList());
-        if (hits.size() == 1) autoClassifyDoc(hits.get(0).getId());
-        else if (hits.size() > 1) log.info("监控自动分类跳过：同名文档 {} 个 ({})", hits.size(), fileName);
+        autoClassifyByFileNames(Collections.singletonList(new String[]{fileName, null}));
+    }
+
+    /**
+     * 批量版（监控一轮回收多个文件时用）：无自动规则直接返回不查库；
+     * 文档库只扫一遍建词干索引，逐对解析后去重再分类。
+     * 每对为 [输出文件名, 原始监控文件名]：监控规则加了文件名前后缀或改名模式时
+     * 输出名与库内文档名对不上，输出名零命中时再试原始名；输出名多命中则跳过，
+     * 不回退原始名，避免在同名歧义下猜错文档。
+     */
+    public void autoClassifyByFileNames(List<String[]> outputAndSourceNames) {
+        if (outputAndSourceNames == null || outputAndSourceNames.isEmpty()) return;
+        if (!hasAutoClassifyRules()) return;
+        Map<String, List<DocInfo>> byStem = new HashMap<>();
+        for (DocInfo d : docInfoDao.findAll())
+            byStem.computeIfAbsent(stem(d.getFileName()).toLowerCase(Locale.ROOT),
+                    k -> new ArrayList<>()).add(d);
+        Set<String> docIds = new LinkedHashSet<>();
+        for (String[] pair : outputAndSourceNames) {
+            if (pair == null || pair.length == 0 || !notEmpty(pair[0])) continue;
+            List<DocInfo> hits = byStem.getOrDefault(
+                    stem(pair[0]).toLowerCase(Locale.ROOT), Collections.emptyList());
+            if (hits.isEmpty() && pair.length > 1 && notEmpty(pair[1])
+                    && !stem(pair[1]).equalsIgnoreCase(stem(pair[0]))) {
+                hits = byStem.getOrDefault(
+                        stem(pair[1]).toLowerCase(Locale.ROOT), Collections.emptyList());
+            }
+            if (hits.size() == 1) docIds.add(hits.get(0).getId());
+            else if (hits.size() > 1)
+                log.info("监控自动分类跳过：同名文档 {} 个 ({})", hits.size(), pair[0]);
+        }
+        for (String docId : docIds) autoClassifyDoc(docId);
     }
 
     static String stem(String name) {
@@ -338,30 +367,30 @@ public class ClassifyService {
     }
 
     private RunRecord runLocked(RunRequest req, boolean dryRun, String trigger, Boolean autoOnly) {
-        if (req == null) req = new RunRequest();
+        final RunRequest reqFinal = req == null ? new RunRequest() : req;
         List<Rule> active;
         synchronized (lock) {
             active = rules.stream()
                     .filter(r -> r.enabled)
                     .filter(r -> autoOnly == null || r.autoClassify)
-                    .filter(r -> req.ruleIds == null || req.ruleIds.isEmpty() || req.ruleIds.contains(r.id))
+                    .filter(r -> reqFinal.ruleIds == null || reqFinal.ruleIds.isEmpty() || reqFinal.ruleIds.contains(r.id))
                     .sorted(Comparator.comparingInt((Rule r) -> r.priority).thenComparingLong(r -> r.createdAt))
                     .collect(Collectors.toList());
         }
         if (active.isEmpty()) throw new IllegalArgumentException("没有可用的启用规则");
 
         List<DocInfo> docs;
-        if (req.docIds != null && !req.docIds.isEmpty()) {
-            if (req.docIds.size() > 5000) throw new IllegalArgumentException("单次最多 5000 个文档");
+        if (reqFinal.docIds != null && !reqFinal.docIds.isEmpty()) {
+            if (reqFinal.docIds.size() > 5000) throw new IllegalArgumentException("单次最多 5000 个文档");
             docs = new ArrayList<>();
-            for (String id : req.docIds) {
+            for (String id : reqFinal.docIds) {
                 DocInfo d = docInfoDao.findById(id);
                 if (d != null) docs.add(d);
             }
         } else {
             docs = docInfoDao.findAll();
-            if (notEmpty(req.folderId) && !"ALL".equalsIgnoreCase(req.folderId.trim()))
-                docs = docs.stream().filter(d -> req.folderId.trim().equals(d.getFolderId()))
+            if (notEmpty(reqFinal.folderId) && !"ALL".equalsIgnoreCase(reqFinal.folderId.trim()))
+                docs = docs.stream().filter(d -> reqFinal.folderId.trim().equals(d.getFolderId()))
                         .collect(Collectors.toList());
         }
 
@@ -475,66 +504,116 @@ public class ClassifyService {
 
     private void applyActions(DocInfo doc, List<Rule> matched, RunItem item) {
         Action a = matched.get(0).action;
-        // 元数据先行：模板不存在等错误在移动文件夹前暴露，避免半执行
-        Map<String, String> metaToSet = new LinkedHashMap<>();
+        // 先校验与快照、后落写：模板不存在/目标文件夹被删等错误要在写元数据前暴露，
+        // 否则 catch 把条目标 error 后回滚会跳过它，已写的元数据残留无法撤销。
+        Map<String, String> explicit = new LinkedHashMap<>();
+        if (a.metadataValues != null)
+            for (Map.Entry<String, String> e : a.metadataValues.entrySet())
+                if (notEmpty(e.getValue())) explicit.put(e.getKey(), e.getValue());
+        if (notEmpty(a.retention)) explicit.put("retention", a.retention.trim());
+        if (notEmpty(a.securityLevel)) explicit.put("securityLevel", a.securityLevel.trim());
         String templateId = notEmpty(a.templateId) ? a.templateId.trim() : null;
-        if (a.metadataValues != null) metaToSet.putAll(a.metadataValues);
-        if (notEmpty(a.retention)) metaToSet.put("retention", a.retention.trim());
-        if (notEmpty(a.securityLevel)) metaToSet.put("securityLevel", a.securityLevel.trim());
-        if (!metaToSet.isEmpty() && templateId == null && metadataService != null) {
+        if (!explicit.isEmpty() && templateId == null && metadataService != null) {
             MetadataModels.DocMetadata existing = metadataService.getRecord(doc.getId());
             templateId = existing != null ? existing.templateId : "builtin-archive";
         }
+        MetadataModels.Template template = null;
+        Map<String, String> toSave = null;
         if (templateId != null && metadataService != null) {
-            MetadataModels.Template t = metadataService.getTemplate(templateId);
-            if (t == null) throw new IllegalArgumentException("元数据模板不存在: " + templateId);
+            template = metadataService.getTemplate(templateId);
+            if (template == null) throw new IllegalArgumentException("元数据模板不存在: " + templateId);
             MetadataModels.DocMetadata existing = metadataService.getRecord(doc.getId());
             item.prevTemplateId = existing == null ? null : existing.templateId;
-            item.prevMetadata = existing == null ? null : new LinkedHashMap<>(existing.values);
-            item.metadataTouched = true;
-            Set<String> fieldKeys = t.fields.stream().map(f -> f.key).collect(Collectors.toSet());
-            Map<String, String> toSave = new LinkedHashMap<>();
+            item.prevMetadata = existing == null || existing.values == null ? null
+                    : new LinkedHashMap<>(existing.values);
+            // 套模板应用字段默认值（与 MetadataService.apply 一致），规则显式填值优先
+            Map<String, String> metaToSet = new LinkedHashMap<>();
+            for (MetadataModels.FieldDef f : template.fields)
+                if (notEmpty(f.defaultValue)) metaToSet.put(f.key, f.defaultValue);
+            metaToSet.putAll(explicit);
+            Set<String> fieldKeys = template.fields.stream().map(f -> f.key).collect(Collectors.toSet());
+            toSave = new LinkedHashMap<>();
             for (Map.Entry<String, String> e : metaToSet.entrySet()) {
                 if (!fieldKeys.contains(e.getKey())) continue;
-                boolean hasExisting = existing != null && notEmpty(existing.values.get(e.getKey()));
+                boolean hasExisting = existing != null && existing.values != null
+                        && notEmpty(existing.values.get(e.getKey()));
                 if (a.overwriteMetadata || !hasExisting) toSave.put(e.getKey(), e.getValue());
             }
-            // 套模板本身也要落记录（即使没有填值）
-            MetadataModels.SaveRecordRequest save = new MetadataModels.SaveRecordRequest();
-            save.templateId = templateId;
-            save.values = toSave;
-            metadataService.saveRecord(doc.getId(), save);
-            item.appliedActions.add("套元数据模板 " + t.name
-                    + (toSave.isEmpty() ? "" : "，填 " + toSave.keySet()));
         }
-
+        // 目标文件夹也在写元数据前解析（不存在则在此抛错，尚无副作用；
+        // 按名新建的文件夹即使后续失败也只是空文件夹，不污染文档数据）
         String targetFolder = resolveTargetFolder(a);
-        if (targetFolder != null && !targetFolder.equals(doc.getFolderId())) {
-            doc.setFolderId(targetFolder);
-            item.toFolderId = targetFolder;
-            item.appliedActions.add("归入文件夹 " + targetFolder);
-        } else if (targetFolder != null) {
-            item.toFolderId = targetFolder;
+        try {
+            if (template != null) {
+                item.metadataTouched = true;
+                // 套模板本身也要落记录（即使没有填值）
+                MetadataModels.SaveRecordRequest save = new MetadataModels.SaveRecordRequest();
+                save.templateId = templateId;
+                save.values = toSave;
+                metadataService.saveRecord(doc.getId(), save);
+                item.appliedActions.add("套元数据模板 " + template.name
+                        + (toSave.isEmpty() ? "" : "，填 " + toSave.keySet()));
+            }
+            if (targetFolder != null && !targetFolder.equals(doc.getFolderId())) {
+                doc.setFolderId(targetFolder);
+                item.toFolderId = targetFolder;
+                item.appliedActions.add("归入文件夹 " + targetFolder);
+            } else if (targetFolder != null) {
+                item.toFolderId = targetFolder;
+            }
+            Set<String> tags = collectTags(matched);
+            if (!tags.isEmpty()) {
+                Set<String> merged = new LinkedHashSet<>();
+                if (notEmpty(doc.getTags()))
+                    for (String t : doc.getTags().split("[,，]")) if (!t.trim().isEmpty()) merged.add(t.trim());
+                merged.addAll(tags);
+                doc.setTags(String.join(",", merged));
+                item.appliedActions.add("打标签 " + String.join(",", tags));
+            }
+            if (notEmpty(a.category)) {
+                doc.setCategory(a.category.trim());
+                item.appliedActions.add("门类 " + a.category.trim());
+            }
+            if (notEmpty(a.securityLevel)) {
+                doc.setSecurityLevel(a.securityLevel.trim());
+                item.appliedActions.add("密级建议 " + a.securityLevel.trim());
+            }
+            if (notEmpty(a.retention)) item.appliedActions.add("保管期限建议 " + a.retention.trim());
+            docInfoDao.update(doc);
+        } catch (RuntimeException e) {
+            // 后段失败（如文档更新抛错）时补偿恢复已写元数据，失败条目不留半执行状态；
+            // 补偿也失败则靠回滚兜底（rollbackLocked 不再跳过 metadataTouched 的 error 条目）
+            if (item.metadataTouched && metadataService != null) {
+                try {
+                    restoreMetadata(item);
+                } catch (Exception restoreError) {
+                    log.warn("分类失败后恢复元数据也失败 doc={}: {}，可整批回滚兜底",
+                            doc.getId(), restoreError.getMessage());
+                }
+            }
+            doc.setFolderId(item.fromFolderId);
+            doc.setTags(item.prevTags);
+            doc.setCategory(item.prevCategory);
+            doc.setSecurityLevel(item.prevSecurityLevel);
+            throw e;
         }
-        Set<String> tags = collectTags(matched);
-        if (!tags.isEmpty()) {
-            Set<String> merged = new LinkedHashSet<>();
-            if (notEmpty(doc.getTags()))
-                for (String t : doc.getTags().split("[,，]")) if (!t.trim().isEmpty()) merged.add(t.trim());
-            merged.addAll(tags);
-            doc.setTags(String.join(",", merged));
-            item.appliedActions.add("打标签 " + String.join(",", tags));
+    }
+
+    /** 按执行前快照恢复元数据：原来无记录则删除，有则逐字段写回（含清空新增字段）。 */
+    private void restoreMetadata(RunItem item) {
+        if (item.prevTemplateId == null) {
+            metadataService.deleteRecord(item.docId);
+            return;
         }
-        if (notEmpty(a.category)) {
-            doc.setCategory(a.category.trim());
-            item.appliedActions.add("门类 " + a.category.trim());
-        }
-        if (notEmpty(a.securityLevel)) {
-            doc.setSecurityLevel(a.securityLevel.trim());
-            item.appliedActions.add("密级建议 " + a.securityLevel.trim());
-        }
-        if (notEmpty(a.retention)) item.appliedActions.add("保管期限建议 " + a.retention.trim());
-        docInfoDao.update(doc);
+        MetadataModels.Template t = metadataService.getTemplate(item.prevTemplateId);
+        if (t == null) return;
+        Map<String, String> restore = new LinkedHashMap<>();
+        for (MetadataModels.FieldDef f : t.fields)
+            restore.put(f.key, item.prevMetadata == null ? null : item.prevMetadata.get(f.key));
+        MetadataModels.SaveRecordRequest save = new MetadataModels.SaveRecordRequest();
+        save.templateId = item.prevTemplateId;
+        save.values = restore;
+        metadataService.saveRecord(item.docId, save);
     }
 
     public List<RunRecord> listRuns(int limit) {
@@ -560,7 +639,10 @@ public class ClassifyService {
         if (rec.dryRun) throw new IllegalArgumentException("试运行记录无需回滚");
         int ok = 0, fail = 0;
         for (RunItem item : rec.items) {
-            if (item.rolledBack || item.error != null) continue;
+            // 执行失败但已写过元数据的条目也要回滚（补偿恢复可能也失败了）；
+            // 无副作用的失败条目无可恢复，跳过。回滚失败的条目 error 被改写，
+            // metadataTouched 的可再次回滚重试。
+            if (item.rolledBack || (item.error != null && !item.metadataTouched)) continue;
             try {
                 DocInfo doc = docInfoDao.findById(item.docId);
                 if (doc == null) throw new IllegalArgumentException("文档已删除");
@@ -572,23 +654,7 @@ public class ClassifyService {
                 doc.setCategory(item.prevCategory);
                 doc.setSecurityLevel(item.prevSecurityLevel);
                 docInfoDao.update(doc);
-                if (item.metadataTouched && metadataService != null) {
-                    if (item.prevTemplateId == null) {
-                        metadataService.deleteRecord(item.docId);
-                    } else {
-                        MetadataModels.Template t = metadataService.getTemplate(item.prevTemplateId);
-                        if (t != null) {
-                            Map<String, String> restore = new LinkedHashMap<>();
-                            for (MetadataModels.FieldDef f : t.fields)
-                                restore.put(f.key, item.prevMetadata == null ? null
-                                        : item.prevMetadata.get(f.key));
-                            MetadataModels.SaveRecordRequest save = new MetadataModels.SaveRecordRequest();
-                            save.templateId = item.prevTemplateId;
-                            save.values = restore;
-                            metadataService.saveRecord(item.docId, save);
-                        }
-                    }
-                }
+                if (item.metadataTouched && metadataService != null) restoreMetadata(item);
                 item.rolledBack = true;
                 ok++;
             } catch (Exception e) {
