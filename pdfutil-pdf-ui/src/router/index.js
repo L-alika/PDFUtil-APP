@@ -64,6 +64,12 @@ const routes = [
         meta: { title: 'PDF 工具箱' }
       },
       {
+        path: 'table-ocr',
+        name: 'TableOcr',
+        component: () => import('@/views/pdf/TableOcr.vue'),
+        meta: { title: '表格识别' }
+      },
+      {
         path: 'watch',
         name: 'FolderWatch',
         component: () => import('@/views/pdf/FolderWatch.vue'),
