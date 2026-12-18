@@ -87,6 +87,8 @@ public class WatchRule {
         /** SUBMITTED / DONE / FAILED / FAILED_FINAL / DONE_DISPOSITION_FAILED */
         private String status;
         private int attempts;
+        /** 处置时源文件已被替换的连续次数，防反复替换死循环 */
+        private int dispositionAttempts;
         private long nextRetryAt;
         private String taskId;
         private String outputPath;
@@ -107,6 +109,8 @@ public class WatchRule {
         public void setStatus(String status) { this.status = status; }
         public int getAttempts() { return attempts; }
         public void setAttempts(int attempts) { this.attempts = attempts; }
+        public int getDispositionAttempts() { return dispositionAttempts; }
+        public void setDispositionAttempts(int dispositionAttempts) { this.dispositionAttempts = dispositionAttempts; }
         public long getNextRetryAt() { return nextRetryAt; }
         public void setNextRetryAt(long nextRetryAt) { this.nextRetryAt = nextRetryAt; }
         public String getTaskId() { return taskId; }

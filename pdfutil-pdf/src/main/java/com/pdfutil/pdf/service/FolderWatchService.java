@@ -292,9 +292,11 @@ public class FolderWatchService {
             int reset = 0;
             for (WatchRule.ProcessedEntry e : processed.values()) {
                 if (id.equals(e.getRuleId())
-                        && ("FAILED".equals(e.getStatus()) || "FAILED_FINAL".equals(e.getStatus()))) {
+                        && ("FAILED".equals(e.getStatus()) || "FAILED_FINAL".equals(e.getStatus())
+                        || "DONE_DISPOSITION_FAILED".equals(e.getStatus()))) {
                     e.setStatus("FAILED");
                     e.setAttempts(0);
+                    e.setDispositionAttempts(0);
                     e.setNextRetryAt(0);
                     e.setError(null);
                     e.setUpdatedAt(System.currentTimeMillis());
@@ -618,7 +620,6 @@ public class FolderWatchService {
             }
             if (entry != null && entry.getSize() == size && entry.getMtime() == mtime) {
                 if ("DONE".equals(entry.getStatus())
-                        || "DONE_DISPOSITION_FAILED".equals(entry.getStatus())
                         || "SUBMITTED".equals(entry.getStatus())
                         || "FAILED_FINAL".equals(entry.getStatus())) {
                     stability.remove(k);
@@ -644,6 +645,15 @@ public class FolderWatchService {
             // 哈希去重：同大小同时间但内容被换掉时靠哈希识别新版本
             String hash = size <= HASH_MAX_BYTES ? sha256(file) : null;
             if (entry != null && "DONE".equals(entry.getStatus())
+                    && entry.getSize() == size && entry.getMtime() == mtime
+                    && (hash == null || hash.equals(entry.getHash()))) {
+                stability.remove(k);
+                continue;
+            }
+            // 处置失败但文件未变（同大小/时间/哈希）：转换已完成，不重复转换，
+            // 等失败清单手动重试；哈希已变说明是未转换的新版本，继续提交。
+            // 这样修复前卡在 DONE_DISPOSITION_FAILED 的存量记录也能自动恢复。
+            if (entry != null && "DONE_DISPOSITION_FAILED".equals(entry.getStatus())
                     && entry.getSize() == size && entry.getMtime() == mtime
                     && (hash == null || hash.equals(entry.getHash()))) {
                 stability.remove(k);
@@ -788,7 +798,6 @@ public class FolderWatchService {
                     if (entry != null && entry.getSize() == item.length()
                             && entry.getMtime() == item.lastModified()
                             && ("DONE".equals(entry.getStatus())
-                            || "DONE_DISPOSITION_FAILED".equals(entry.getStatus())
                             || "FAILED_FINAL".equals(entry.getStatus())
                             || "SUBMITTED".equals(entry.getStatus())
                             || ("FAILED".equals(entry.getStatus())
@@ -856,22 +865,48 @@ public class FolderWatchService {
                 continue;
             }
             if ("SUCCESS".equals(item.getStatus())) {
-                String dispositionError = applyDisposition(rule, entry);
+                DispositionOutcome outcome = applyDisposition(rule, entry);
                 synchronized (lock) {
                     entry.setOutputPath(item.getOutputPath());
                     entry.setAttempts(0);
-                    entry.setNextRetryAt(0);
                     entry.setUpdatedAt(System.currentTimeMillis());
-                    if (dispositionError == null) {
+                    if (outcome.error == null) {
                         entry.setStatus("DONE");
                         entry.setError(null);
+                        entry.setNextRetryAt(0);
+                        entry.setDispositionAttempts(0);
                         addHistory(rule, entry.getPath(), "DONE",
                                 "转换完成" + dispositionNote(rule));
+                    } else if (outcome.sourceChanged) {
+                        // 源文件在转换期间被替换：当前文件是未转换的新版本，
+                        // 不能记终态 DONE_DISPOSITION_FAILED（扫描会当已完成，
+                        // 新版本永远不转换）。转待重试走退避重新提交；
+                        // 连续替换用 dispositionAttempts 封顶防死循环，
+                        // 超限进失败清单可手动重试。
+                        int dAttempts = entry.getDispositionAttempts() + 1;
+                        entry.setDispositionAttempts(dAttempts);
+                        entry.setError(outcome.error);
+                        if (dAttempts > rule.getMaxRetries()) {
+                            entry.setStatus("FAILED_FINAL");
+                            entry.setNextRetryAt(0);
+                            addHistory(rule, entry.getPath(), "FAILED_FINAL",
+                                    "源文件反复被替换，处置核对失败 " + dAttempts
+                                            + " 次，已停自动重试: " + outcome.error);
+                        } else {
+                            entry.setStatus("FAILED");
+                            long backoff = RETRY_BACKOFF_MS[Math.min(dAttempts - 1,
+                                    RETRY_BACKOFF_MS.length - 1)];
+                            entry.setNextRetryAt(System.currentTimeMillis() + backoff);
+                            addHistory(rule, entry.getPath(), "FAILED",
+                                    "源文件已被替换，新版本稍后重新转换: " + outcome.error);
+                        }
                     } else {
                         entry.setStatus("DONE_DISPOSITION_FAILED");
-                        entry.setError(dispositionError);
+                        entry.setError(outcome.error);
+                        entry.setNextRetryAt(0);
+                        entry.setDispositionAttempts(0);
                         addHistory(rule, entry.getPath(), "DONE_DISPOSITION_FAILED",
-                                "转换完成但源文件处置失败: " + dispositionError);
+                                "转换完成但源文件处置失败: " + outcome.error);
                     }
                     changed = true;
                 }
@@ -931,38 +966,51 @@ public class FolderWatchService {
         return "";
     }
 
-    /** 返回 null 表示处置成功，否则返回错误说明。只在转换成功后调用。 */
-    private String applyDisposition(WatchRule rule, WatchRule.ProcessedEntry entry) {
+    private static class DispositionOutcome {
+        private final String error;
+        /** 源文件已被替换为未转换的新版本，调用方须转待重试而非终态 */
+        private final boolean sourceChanged;
+
+        private DispositionOutcome(String error, boolean sourceChanged) {
+            this.error = error;
+            this.sourceChanged = sourceChanged;
+        }
+    }
+
+    /** error 为 null 表示处置成功。只在转换成功后调用。 */
+    private DispositionOutcome applyDisposition(WatchRule rule, WatchRule.ProcessedEntry entry) {
         if ("KEEP".equals(rule.getDisposition())) {
-            return null;
+            return new DispositionOutcome(null, false);
         }
         File source = new File(entry.getPath());
         if (!source.isFile()) {
-            return null;
+            return new DispositionOutcome(null, false);
         }
         // 处置前确认文件还是提交时那一版，期间被替换的新文件不能误删/移
         if (source.length() != entry.getSize() || source.lastModified() != entry.getMtime()) {
-            return "源文件在转换期间已被修改，未执行处置，新版本将重新处理";
+            return new DispositionOutcome(
+                    "源文件在转换期间已被修改，未执行处置，新版本将重新处理", true);
         }
         // 有记录哈希时必须核对哈希：同大小同 mtime 的替换文件靠大小+时间
         // 识别不出来，不能把未转换的版本移动/删除。超大文件无哈希才退化。
         if (entry.getHash() != null) {
             String currentHash = sha256(source);
             if (currentHash == null || !currentHash.equals(entry.getHash())) {
-                return "源文件内容与提交时不一致（哈希不匹配），未执行处置，新版本将重新处理";
+                return new DispositionOutcome(
+                        "源文件内容与提交时不一致（哈希不匹配），未执行处置，新版本将重新处理", true);
             }
         }
         try {
             if ("DELETE".equals(rule.getDisposition())) {
                 Files.delete(source.toPath());
-                return null;
+                return new DispositionOutcome(null, false);
             }
             // MOVE：保留相对源目录的路径，目标必须落在已处理目录内
             Path sourceRoot = Paths.get(rule.getSourceDir());
             Path rel = sourceRoot.relativize(Paths.get(entry.getPath()));
             Path target = Paths.get(rule.getProcessedDir()).resolve(rel).normalize();
             if (!target.startsWith(Paths.get(rule.getProcessedDir()).normalize())) {
-                return "已处理目标路径越界，已跳过移动";
+                return new DispositionOutcome("已处理目标路径越界，已跳过移动", false);
             }
             Files.createDirectories(target.getParent());
             Path finalTarget = target;
@@ -982,9 +1030,10 @@ public class FolderWatchService {
                 Files.copy(source.toPath(), finalTarget);
                 Files.delete(source.toPath());
             }
-            return null;
+            return new DispositionOutcome(null, false);
         } catch (Exception e) {
-            return e.getMessage() != null ? e.getMessage() : e.toString();
+            return new DispositionOutcome(
+                    e.getMessage() != null ? e.getMessage() : e.toString(), false);
         }
     }
 
