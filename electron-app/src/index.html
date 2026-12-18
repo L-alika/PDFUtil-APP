@@ -245,6 +245,9 @@
         <button id="topTabQc" class="flex-1 px-6 py-3 text-sm font-medium text-slate-500 hover:text-slate-700 border-b-2 border-transparent flex items-center justify-center gap-2">
             <span class="material-symbols-outlined text-sm">rule</span>
             转换前质检
+        <button id="topTabProof" class="flex-1 px-6 py-3 text-sm font-medium text-slate-500 hover:text-slate-700 border-b-2 border-transparent flex items-center justify-center gap-2">
+            <span class="material-symbols-outlined text-sm">spellcheck</span>
+            OCR 校对
         </button>
     </div>
 
@@ -1012,6 +1015,26 @@
                     <button data-qc-filter="PASS" class="qc-filter-btn px-3 py-1 rounded-full border border-border text-sm">只看通过</button>
                 </div>
                 <div id="qcResult" class="text-sm text-slate-600"></div>
+        <!-- OCR 校对区块 -->
+        <div id="proofSection" class="flex-1 flex flex-col overflow-hidden" style="display: none;">
+            <div class="flex-1 p-6 flex flex-col gap-3 overflow-hidden">
+                <div class="flex items-center gap-2 flex-wrap">
+                    <select id="proofDocSelect" class="px-3 py-2 rounded-lg border border-border text-sm bg-white"></select>
+                    <button id="proofReOcrBtn" class="px-3 py-2 rounded-lg border border-border text-sm bg-white">整档重新 OCR</button>
+                    <button id="proofSaveBtn" class="px-3 py-2 rounded-lg bg-primary text-white text-sm">保存修正</button>
+                    <button id="proofRebuildBtn" class="px-3 py-2 rounded-lg border border-border text-sm bg-white">重建为新文件</button>
+                    <button id="proofPrevBtn" class="px-2 py-1 rounded-lg border border-border text-sm bg-white">上一页</button>
+                    <span id="proofPageLabel" class="text-sm text-slate-500"></span>
+                    <button id="proofNextBtn" class="px-2 py-1 rounded-lg border border-border text-sm bg-white">下一页</button>
+                    <span id="proofMsg" class="text-sm text-slate-500"></span>
+                </div>
+                <div class="flex-1 grid grid-cols-2 gap-4 overflow-hidden">
+                    <div id="proofImageWrap" class="relative bg-white rounded-xl border border-border overflow-auto">
+                        <img id="proofPageImg" alt="页面原图" class="w-full block" style="display:none;">
+                        <div id="proofBoxLayer" class="absolute inset-0"></div>
+                    </div>
+                    <div id="proofLineList" class="bg-white rounded-xl border border-border overflow-auto divide-y"></div>
+                </div>
             </div>
         </div>
     </main>
@@ -1096,6 +1119,8 @@
         const taskCenterSection = document.getElementById('taskCenterSection');
         const topTabQc = document.getElementById('topTabQc');
         const qcSection = document.getElementById('qcSection');
+        const topTabProof = document.getElementById('topTabProof');
+        const proofSection = document.getElementById('proofSection');
         const archiveMetadataPanel = document.getElementById('archiveMetadataPanel');
         const archiveFileList = document.getElementById('archiveFileList');
         const addArchiveFilesBtn = document.getElementById('addArchiveFilesBtn');
@@ -1391,6 +1416,7 @@
             topTabArchive.addEventListener('click', () => switchTopTab('archive'));
             topTabTasks.addEventListener('click', () => switchTopTab('tasks'));
             topTabQc.addEventListener('click', () => switchTopTab('qc'));
+            topTabProof.addEventListener('click', () => switchTopTab('proof'));
         }
 
         // 切换顶层标签（PDF转换 / 批量复制 / 统计信息 / 档案著录）
@@ -1399,7 +1425,7 @@
             const topTabBar = document.getElementById('topTabBar');
 
             // 重置所有标签样式
-            [topTabPdf, topTabCopy, topTabStats, topTabArchive, topTabTasks, topTabQc].forEach(el => {
+            [topTabPdf, topTabCopy, topTabStats, topTabArchive, topTabTasks, topTabQc, topTabProof].forEach(el => {
                 el.classList.remove('text-primary', 'border-primary', 'bg-white');
                 el.classList.add('text-slate-500', 'border-transparent');
             });
@@ -1412,6 +1438,7 @@
             taskCenterSection.style.display = 'none';
             stopTaskPolling();
             qcSection.style.display = 'none';
+            proofSection.style.display = 'none';
             if (archiveMetadataPanel) archiveMetadataPanel.classList.add('hidden');
 
             if (tab === 'pdf') {
@@ -1456,6 +1483,13 @@
                 qcSection.style.display = '';
                 if (settingsPanel) settingsPanel.style.display = 'none';
                 if (topTabBar) topTabBar.classList.add('right-0');
+            } else if (tab === 'proof') {
+                topTabProof.classList.add('text-primary', 'border-primary', 'bg-white');
+                topTabProof.classList.remove('text-slate-500', 'border-transparent');
+                proofSection.style.display = '';
+                if (settingsPanel) settingsPanel.style.display = 'none';
+                if (topTabBar) topTabBar.classList.add('right-0');
+                initProofreading();
             }
         }
 
@@ -4616,6 +4650,173 @@
             errorReportSection?.classList.add('hidden');
             errorCount.textContent = '0';
             errorSummary.innerHTML = '<p>无错误信息</p>';
+        }
+
+        // ==================== OCR 校对台 ====================
+        let proofData = null;
+        let proofPage = 0;
+        let proofInited = false;
+        const PROOF_LOW = 0.85;
+
+        async function proofHeaders() {
+            const headers = { 'Content-Type': 'application/json' };
+            if (window.electronAPI && window.electronAPI.getLocalToken) {
+                const token = await window.electronAPI.getLocalToken();
+                if (token) headers['X-PDFUtil-Token'] = token;
+            }
+            return headers;
+        }
+        function proofDocId() { return document.getElementById('proofDocSelect').value; }
+        function proofMsg(text) { document.getElementById('proofMsg').textContent = text || ''; }
+        function proofEscape(t) {
+            return String(t == null ? '' : t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+        }
+
+        async function initProofreading() {
+            if (proofInited) return;
+            proofInited = true;
+            const select = document.getElementById('proofDocSelect');
+            select.addEventListener('change', loadProofData);
+            document.getElementById('proofReOcrBtn').addEventListener('click', proofReOcr);
+            document.getElementById('proofSaveBtn').addEventListener('click', proofSave);
+            document.getElementById('proofRebuildBtn').addEventListener('click', proofRebuild);
+            document.getElementById('proofPrevBtn').addEventListener('click', () => { if (proofPage > 0) { proofPage--; renderProofPage(); } });
+            document.getElementById('proofNextBtn').addEventListener('click', () => {
+                if (proofData && proofPage < proofData.pages.length - 1) { proofPage++; renderProofPage(); }
+            });
+            try {
+                const resp = await fetch(`${API_BASE}/api/server/doc/list?pageNum=1&pageSize=100`, { headers: await proofHeaders() });
+                const result = await resp.json();
+                const rows = (result.data && result.data.rows) || [];
+                select.innerHTML = '<option value="">选择文档…</option>' +
+                    rows.map(d => `<option value="${proofEscape(d.id)}">${proofEscape(d.fileName)}</option>`).join('');
+            } catch (e) {
+                proofMsg('文档列表加载失败: ' + e.message);
+            }
+        }
+
+        async function loadProofData() {
+            proofData = null; proofPage = 0;
+            if (!proofDocId()) { renderProofPage(); return; }
+            proofMsg('加载中…');
+            try {
+                const resp = await fetch(`${API_BASE}/api/server/doc/proofreading/${encodeURIComponent(proofDocId())}`, { headers: await proofHeaders() });
+                const result = await resp.json();
+                if (result.data && result.data.hasData) {
+                    proofData = result.data.proof;
+                    proofMsg('');
+                } else {
+                    proofMsg('该文档尚无校对数据，点「整档重新 OCR」生成。');
+                }
+            } catch (e) {
+                proofMsg('加载失败: ' + e.message);
+            }
+            renderProofPage();
+        }
+
+        async function renderProofPage() {
+            const img = document.getElementById('proofPageImg');
+            const layer = document.getElementById('proofBoxLayer');
+            const list = document.getElementById('proofLineList');
+            const label = document.getElementById('proofPageLabel');
+            layer.innerHTML = ''; list.innerHTML = '';
+            if (!proofData || !proofData.pages.length) { img.style.display = 'none'; label.textContent = ''; return; }
+            const page = proofData.pages[proofPage];
+            label.textContent = `第 ${proofPage + 1} / ${proofData.pages.length} 页`;
+            // 页面图（带令牌 fetch 后转 objectURL）
+            try {
+                const resp = await fetch(`${API_BASE}/api/server/doc/proofreading/${encodeURIComponent(proofDocId())}/page-image/${proofPage}?dpi=${proofData.sourceDpi || 0}`, { headers: await proofHeaders() });
+                if (resp.ok) {
+                    img.src = URL.createObjectURL(await resp.blob());
+                    img.style.display = '';
+                } else { img.style.display = 'none'; proofMsg('页面图渲染失败，文本仍可校对。'); }
+            } catch (e) { img.style.display = 'none'; }
+            // 行框：bbox 像素坐标 -> 百分比定位
+            page.lines.forEach(line => {
+                const [minX, minY, maxX, maxY] = line.bbox;
+                const box = document.createElement('div');
+                const low = line.confidence == null || line.confidence < PROOF_LOW;
+                box.className = 'absolute border ' + (low && !line.checked ? 'border-amber-400 bg-amber-400/10' : 'border-emerald-400/60');
+                box.style.left = (minX * 100 / page.imageWidth) + '%';
+                box.style.top = (minY * 100 / page.imageHeight) + '%';
+                box.style.width = ((maxX - minX) * 100 / page.imageWidth) + '%';
+                box.style.height = ((maxY - minY) * 100 / page.imageHeight) + '%';
+                box.title = line.text;
+                layer.appendChild(box);
+            });
+            list.innerHTML = page.lines.map(line => {
+                const conf = line.confidence == null ? '未知' : Math.round(line.confidence * 100) + '%';
+                const low = line.confidence == null || line.confidence < PROOF_LOW;
+                return `<div class="p-2 flex items-start gap-2">
+                    <span class="text-xs px-1.5 py-0.5 rounded ${low ? 'bg-amber-100 text-amber-700' : 'bg-emerald-50 text-emerald-600'}">${conf}</span>
+                    <textarea data-proof-line="${proofEscape(line.id)}" rows="1" class="flex-1 text-sm px-2 py-1 rounded border border-border ${low && !line.checked ? 'bg-amber-50' : ''}">${proofEscape(line.text)}</textarea>
+                    <label class="text-xs flex items-center gap-1"><input type="checkbox" data-proof-check="${proofEscape(line.id)}" ${line.checked ? 'checked' : ''}> 已校对</label>
+                </div>`;
+            }).join('') || '<p class="p-4 text-sm text-slate-500">本页无文本行。</p>';
+            list.querySelectorAll('[data-proof-line]').forEach(el => {
+                el.addEventListener('input', () => {
+                    const line = page.lines.find(l => l.id === el.dataset.proofLine);
+                    if (line) line.text = el.value;
+                });
+            });
+            list.querySelectorAll('[data-proof-check]').forEach(el => {
+                el.addEventListener('change', () => {
+                    const line = page.lines.find(l => l.id === el.dataset.proofCheck);
+                    if (line) line.checked = el.checked;
+                });
+            });
+        }
+
+        async function proofReOcr() {
+            if (!proofDocId()) { proofMsg('先选择文档'); return; }
+            proofMsg('整档重新 OCR 中…');
+            try {
+                const resp = await fetch(`${API_BASE}/api/server/doc/proofreading/${encodeURIComponent(proofDocId())}/re-ocr?pageIndex=-1`,
+                    { method: 'POST', headers: await proofHeaders() });
+                const result = await resp.json();
+                if (result.code === 0 || result.code === 200) {
+                    proofData = result.data; proofPage = 0;
+                    proofMsg('OCR 完成（已有修正已被覆盖）。');
+                    renderProofPage();
+                } else proofMsg('重新 OCR 失败: ' + (result.msg || ''));
+            } catch (e) { proofMsg('重新 OCR 失败: ' + e.message); }
+        }
+
+        async function proofSave() {
+            if (!proofData) { proofMsg('无校对数据'); return false; }
+            try {
+                const resp = await fetch(`${API_BASE}/api/server/doc/proofreading/${encodeURIComponent(proofDocId())}`, {
+                    method: 'PUT', headers: await proofHeaders(),
+                    body: JSON.stringify({
+                        baseUpdatedAt: proofData.updatedAt,
+                        pages: proofData.pages.map(pg => ({
+                            pageIndex: pg.pageIndex,
+                            lines: pg.lines.map(l => ({ id: l.id, text: l.text, checked: l.checked }))
+                        }))
+                    })
+                });
+                const result = await resp.json();
+                if (result.code === 0 || result.code === 200) {
+                    proofData = result.data; proofMsg('修正已保存。'); return true;
+                }
+                proofMsg('保存失败: ' + (result.msg || '')); return false;
+            } catch (e) { proofMsg('保存失败: ' + e.message); return false; }
+        }
+
+        async function proofRebuild() {
+            if (!proofData) { proofMsg('无校对数据'); return; }
+            if (!await proofSave()) return;
+            proofMsg('重建双层 PDF 中…');
+            try {
+                const resp = await fetch(`${API_BASE}/api/server/doc/proofreading/${encodeURIComponent(proofDocId())}/rebuild`, {
+                    method: 'POST', headers: await proofHeaders(),
+                    body: JSON.stringify({ mode: 'new' })
+                });
+                const result = await resp.json();
+                proofMsg((result.code === 0 || result.code === 200)
+                    ? '重建完成: ' + result.data.fileName
+                    : '重建失败: ' + (result.msg || ''));
+            } catch (e) { proofMsg('重建失败: ' + e.message); }
         }
     </script>
 </body>

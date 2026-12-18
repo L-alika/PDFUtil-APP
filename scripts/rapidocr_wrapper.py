@@ -279,7 +279,7 @@ def process_single_image(ocr_engine, img_path):
                 page_items.append({
                     "text": text,
                     "text_region": [[int(p[0]), int(p[1])] for p in box] if box else [],
-                    "confidence": float(score) if isinstance(score, (int, float)) else 0.99
+                    "confidence": float(score) if isinstance(score, (int, float)) else None  # 无真实分数时如实给 null，不造假
                 })
     
     # 确保 elapse 是数字（RapidOCR 可能返回列表）

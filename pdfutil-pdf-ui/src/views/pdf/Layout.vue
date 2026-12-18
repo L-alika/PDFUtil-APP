@@ -92,6 +92,14 @@
                   <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/>
                 </svg>
                 <span>转换前质检</span>
+              :class="currentRoute.includes('/pdf/proofreading') ? 'bg-brand-50 text-brand-600 shadow-craft-sm border border-brand-100' : 'text-ink-secondary hover:bg-canvas-hover hover:text-ink-primary'"
+              @click="navigateProofreading"
+            >
+              <span class="flex items-center gap-2.5">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/>
+                </svg>
+                <span>OCR 校对台</span>
               </span>
             </button>
           </nav>
@@ -1064,6 +1072,9 @@ const navigateAllFiles = () => {
 
 const navigateSearchHall = () => {
   router.push('/pdf/search')
+}
+const navigateProofreading = () => {
+  router.push('/pdf/proofreading')
 }
 
 const navigateBatchTasks = () => {
