@@ -32,7 +32,8 @@ public class LocalAccessConfig implements WebMvcConfigurer {
                         "/api/pdf/qc/**",
                         "/api/pdf/metadata/**",
                         "/api/pdf/toolbox/**",
-                        "/api/pdf/watch/**"
+                        "/api/pdf/watch/**",
+                        "/api/pdf/table/**"
                 );
     }
 }

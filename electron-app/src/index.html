@@ -307,6 +307,10 @@ function renderQc() {
             <span class="material-symbols-outlined text-sm">search</span>
             全文检索
         </button>
+        <button id="topTabTable" class="flex-1 px-6 py-3 text-sm font-medium text-slate-500 hover:text-slate-700 border-b-2 border-transparent flex items-center justify-center gap-2">
+            <span class="material-symbols-outlined text-sm">table</span>
+            表格识别
+        </button>
         <button id="topTabWatch" class="flex-1 px-6 py-3 text-sm font-medium text-slate-500 hover:text-slate-700 border-b-2 border-transparent flex items-center justify-center gap-2">
             <span class="material-symbols-outlined text-sm">visibility</span>
             文件夹监控
@@ -1137,6 +1141,20 @@ function renderQc() {
             </div>
         </div>
 
+        <!-- 表格识别区块 -->
+        <div id="tableSection" class="flex-1 flex flex-col overflow-hidden" style="display: none;">
+            <div class="flex-1 p-6 overflow-auto">
+                <h3 class="text-base font-bold text-slate-900 mb-1">表格识别转 Excel</h3>
+                <p class="text-sm text-slate-500 mb-4">图片/PDF 表格 OCR 聚类后导出 Excel。可编辑校对在 Web 端「表格识别」页。</p>
+                <textarea id="tblFiles" rows="3" class="w-full border border-border rounded-xl px-3 py-2 text-sm mb-3" placeholder="文件路径，每行一个"></textarea>
+                <div class="flex gap-2 mb-3 flex-wrap items-center">
+                    <input id="tblOutDir" type="text" class="flex-1 border border-border rounded-xl px-3 py-2 text-sm" placeholder="导出目录" />
+                    <button id="tblRunBtn" class="px-4 py-2 bg-primary hover:bg-primary-hover text-white font-semibold rounded-xl text-sm">识别并导出 Excel</button>
+                </div>
+                <div id="tblResult" class="text-sm text-slate-600"></div>
+            </div>
+        </div>
+
         <!-- 全文检索区块 -->
         <div id="searchSection" class="flex-1 flex flex-col overflow-hidden" style="display: none;">
             <div class="flex-1 p-6 overflow-auto">
@@ -1253,6 +1271,8 @@ function renderQc() {
         const toolboxSection = document.getElementById('toolboxSection');
         const topTabSearch = document.getElementById('topTabSearch');
         const topTabWatch = document.getElementById('topTabWatch');
+        const topTabTable = document.getElementById('topTabTable');
+        const tableSection = document.getElementById('tableSection');
         const watchSection = document.getElementById('watchSection');
         const searchSection = document.getElementById('searchSection');
         const archiveMetadataPanel = document.getElementById('archiveMetadataPanel');
@@ -1555,6 +1575,8 @@ function renderQc() {
             topTabToolbox.addEventListener('click', () => switchTopTab('toolbox'));
             topTabSearch.addEventListener('click', () => switchTopTab('search'));
             topTabWatch.addEventListener('click', () => switchTopTab('watch'));
+            topTabTable.addEventListener('click', () => switchTopTab('table'));
+            document.getElementById('tblRunBtn').addEventListener('click', runTableOcr);
             document.getElementById('watchRefreshBtn').addEventListener('click', loadWatchOverview);
             document.getElementById('ftSearchBtn').addEventListener('click', runFulltextSearch);
             document.getElementById('ftRebuildBtn').addEventListener('click', rebuildFulltextIndex);
@@ -1568,7 +1590,7 @@ function renderQc() {
             const topTabBar = document.getElementById('topTabBar');
 
             // 重置所有标签样式
-            [topTabPdf, topTabCopy, topTabStats, topTabArchive, topTabTasks, topTabQc, topTabProof, topTabMeta, topTabToolbox, topTabSearch, topTabWatch].forEach(el => {
+            [topTabPdf, topTabCopy, topTabStats, topTabArchive, topTabTasks, topTabQc, topTabProof, topTabMeta, topTabToolbox, topTabSearch, topTabWatch, topTabTable].forEach(el => {
                 el.classList.remove('text-primary', 'border-primary', 'bg-white');
                 el.classList.add('text-slate-500', 'border-transparent');
             });
@@ -1586,6 +1608,7 @@ function renderQc() {
             toolboxSection.style.display = 'none';
             searchSection.style.display = 'none';
             watchSection.style.display = 'none';
+            tableSection.style.display = 'none';
             if (archiveMetadataPanel) archiveMetadataPanel.classList.add('hidden');
 
             if (tab === 'pdf') {
@@ -1656,6 +1679,12 @@ function renderQc() {
                 searchSection.style.display = '';
                 if (settingsPanel) settingsPanel.style.display = 'none';
                 if (topTabBar) topTabBar.classList.add('right-0');
+            } else if (tab === 'table') {
+                topTabTable.classList.add('text-primary', 'border-primary', 'bg-white');
+                topTabTable.classList.remove('text-slate-500', 'border-transparent');
+                tableSection.style.display = '';
+                if (settingsPanel) settingsPanel.style.display = 'none';
+                if (topTabBar) topTabBar.classList.add('right-0');
             } else if (tab === 'watch') {
                 topTabWatch.classList.add('text-primary', 'border-primary', 'bg-white');
                 topTabWatch.classList.remove('text-slate-500', 'border-transparent');
@@ -1704,6 +1733,32 @@ function renderQc() {
                 msg.textContent = '已开始扫描';
                 setTimeout(loadWatchOverview, 2000);
             } catch (e) { msg.textContent = e.message; }
+        }
+
+        async function runTableOcr() {
+            const paths = document.getElementById('tblFiles').value.split('\n').map(x => x.trim()).filter(Boolean);
+            const outDir = document.getElementById('tblOutDir').value.trim();
+            const el = document.getElementById('tblResult');
+            if (!paths.length || !outDir) { el.textContent = '请填文件路径和导出目录'; return; }
+            el.textContent = '识别中…';
+            try {
+                const headers = await qcHeaders();
+                const res = await fetch(API_BASE + '/api/pdf/table/recognize', { method: 'POST', headers, body: JSON.stringify({ paths }) });
+                const json = await res.json();
+                if (json.code !== 200) throw new Error(json.msg || '识别失败');
+                const sheets = [];
+                const errors = [];
+                (json.data.results || []).forEach(r => {
+                    if (r.success) sheets.push(...(r.sheets || []));
+                    else errors.push(r.path + ': ' + r.error);
+                });
+                if (!sheets.length) throw new Error('无识别结果 ' + errors.join('；'));
+                const exp = await fetch(API_BASE + '/api/pdf/table/export', { method: 'POST', headers,
+                    body: JSON.stringify({ outputDir: outDir, fileName: 'table-ocr', format: 'xlsx', headerBold: true, sheets }) });
+                const expJson = await exp.json();
+                if (expJson.code !== 200) throw new Error(expJson.msg || '导出失败');
+                el.textContent = '已导出 ' + sheets.length + ' 个表到 ' + expJson.data.outputPath + (errors.length ? '；失败：' + errors.join('；') : '');
+            } catch (e) { el.textContent = e.message; }
         }
 
         async function runToolbox() {
