@@ -37,7 +37,11 @@ import java.util.Map;
  */
 @RestController
 @RequestMapping("/api/server/doc")
-@CrossOrigin(origins = "*", allowedHeaders = "*", methods = {RequestMethod.GET, RequestMethod.POST, RequestMethod.PUT, RequestMethod.DELETE})
+// 仅允许本机来源跨域（Vue 开发代理/Electron）；同源部署不需要 CORS。
+// 接口本身另由 LocalAccessInterceptor 做 token/回环访问控制。
+@CrossOrigin(originPatterns = {"http://localhost:*", "http://127.0.0.1:*", "https://localhost:*", "https://127.0.0.1:*"},
+        allowedHeaders = {"Content-Type", "X-PDFUtil-Token"},
+        methods = {RequestMethod.GET, RequestMethod.POST, RequestMethod.PUT, RequestMethod.DELETE})
 public class DocManagementController extends BaseController {
 
     private static final Logger log = LoggerFactory.getLogger(DocManagementController.class);
@@ -128,12 +132,19 @@ public class DocManagementController extends BaseController {
             @RequestParam(value = "archiveCode", required = false) String archiveCode,
             @RequestParam(value = "deptId", required = false, defaultValue = "0") String deptId,
             @RequestParam(value = "folderId", required = false, defaultValue = "0") String folderId,
-            @RequestParam(value = "operator", required = false, defaultValue = "admin") String operator) {
+            @RequestParam(value = "operator", required = false, defaultValue = "anonymous") String operator) {
         if (file == null || file.isEmpty()) {
             return AjaxResult.error("上传文件不能为空");
         }
+        // operator/deptId 仅为记录字段（无登录体系，不能作为权限依据），
+        // 这里做格式校验防止伪造超长/控制字符污染记录；访问控制见 LocalAccessInterceptor。
+        String safeOperator = sanitizeOperator(operator);
+        String safeDeptId = sanitizeDeptId(deptId);
+        if (safeDeptId == null) {
+            return AjaxResult.error("deptId 格式不合法");
+        }
         try {
-            DocInfo doc = docManagementService.uploadDocument(file, archiveCode, deptId, folderId, operator);
+            DocInfo doc = docManagementService.uploadDocument(file, archiveCode, safeDeptId, folderId, safeOperator);
             return AjaxResult.success("文档上传成功，已提交后台进行全文解析与索引", doc);
         } catch (Exception e) {
             log.error("文档上传处理失败", e);
@@ -153,6 +164,9 @@ public class DocManagementController extends BaseController {
             @RequestParam(value = "folderId", required = false, defaultValue = "ALL") String folderId,
             @RequestParam(value = "pageNum", required = false, defaultValue = "1") int pageNum,
             @RequestParam(value = "pageSize", required = false, defaultValue = "12") int pageSize) {
+        if (deptId != null && sanitizeDeptId(deptId) == null) {
+            return AjaxResult.error("deptId 格式不合法");
+        }
         List<DocInfo> list = docInfoDao.findList(keyword, archiveCode, status, deptId, folderId, pageNum, pageSize);
         int total = docInfoDao.count(keyword, archiveCode, status, deptId, folderId);
 
@@ -318,5 +332,32 @@ public class DocManagementController extends BaseController {
 
         Map<String, Object> searchResult = docManagementService.searchFulltext(keyword, archiveCode, folderId, pageNum, pageSize);
         return AjaxResult.success(searchResult);
+    }
+
+    /**
+     * 操作人仅为记录字段：去空白、去控制字符、限长，空时记为 anonymous，
+     * 不再默认伪装成 admin。
+     */
+    private String sanitizeOperator(String operator) {
+        if (operator == null) {
+            return "anonymous";
+        }
+        String cleaned = operator.replaceAll("[\\p{Cntrl}]", "").trim();
+        if (cleaned.isEmpty()) {
+            return "anonymous";
+        }
+        return cleaned.length() > 64 ? cleaned.substring(0, 64) : cleaned;
+    }
+
+    /**
+     * deptId 仅允许字母、数字、下划线、连字符（最长 64），不合法返回 null。
+     * 注意这只是格式校验，不构成部门权限隔离。
+     */
+    private String sanitizeDeptId(String deptId) {
+        if (deptId == null || deptId.trim().isEmpty()) {
+            return "0";
+        }
+        String value = deptId.trim();
+        return value.matches("[A-Za-z0-9_-]{1,64}") ? value : null;
     }
 }

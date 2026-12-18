@@ -112,8 +112,10 @@ public class DocManagementService {
      * 接收用户上传文件，持久化至存储系统与元数据，并创建后台异步提取任务
      */
     public DocInfo uploadDocument(MultipartFile file, String archiveCode, String deptId, String folderId, String operator) throws IOException {
-        String originalFileName = file.getOriginalFilename();
         String fileExt = FileUploadUtils.getExtension(file);
+        // 原始文件名来自客户端，必须清洗为纯文件名（basename），
+        // 防止 ../ 等路径穿越片段拼入存储路径
+        String originalFileName = sanitizeFileName(file.getOriginalFilename(), fileExt);
         String docId = UUID.randomUUID().toString().replace("-", "");
         String dateDir = new SimpleDateFormat("yyyy/MM/dd").format(new Date());
 
@@ -144,7 +146,7 @@ public class DocManagementService {
         docInfo.setPreviewPdfPath("preview/" + docId + ".pdf");
         docInfo.setDeptId(deptId != null && !deptId.isEmpty() ? deptId : "0");
         docInfo.setFolderId(folderId != null && !folderId.isEmpty() ? folderId : "0");
-        docInfo.setCreateBy(operator != null && !operator.isEmpty() ? operator : "admin");
+        docInfo.setCreateBy(operator != null && !operator.isEmpty() ? operator : "anonymous");
         docInfo.setStatus("WAITING");
         docInfo.setOcrStatus("PENDING");
 
@@ -165,6 +167,30 @@ public class DocManagementService {
         submitTask(taskId);
 
         return docInfo;
+    }
+
+    /**
+     * 把客户端提供的原始文件名清洗为安全的纯文件名：
+     * 只保留最后一个路径段，去除控制字符与路径分隔符，
+     * 空名或 "." / ".." 时回退为 unnamed.<ext>。
+     */
+    static String sanitizeFileName(String originalFileName, String fileExt) {
+        String name = originalFileName == null ? "" : originalFileName.replace('\\', '/');
+        int slash = name.lastIndexOf('/');
+        if (slash >= 0) {
+            name = name.substring(slash + 1);
+        }
+        name = name.replaceAll("[\\p{Cntrl}]", "").trim();
+        if (name.isEmpty() || ".".equals(name) || "..".equals(name)) {
+            name = "unnamed" + (fileExt != null && !fileExt.isEmpty() ? "." + fileExt : "");
+        }
+        // 限长，避免超长文件名导致文件系统报错（保留扩展名）
+        if (name.length() > 200) {
+            int dot = name.lastIndexOf('.');
+            String ext = dot > 0 ? name.substring(dot) : "";
+            name = name.substring(0, 200 - ext.length()) + ext;
+        }
+        return name;
     }
 
     /**

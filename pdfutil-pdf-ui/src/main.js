@@ -7,6 +7,10 @@ import 'element-plus/dist/index.css'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import * as ElementPlusIconsVue from '@element-plus/icons-vue'
 import '@/styles/tailwind.css'
+import { applyLocalToken } from '@/utils/localToken'
+
+// 服务器部署启用访问令牌时，为所有 axios 请求（含直接 import axios 的组件）注入令牌头
+applyLocalToken()
 
 const app = createApp(App)
 

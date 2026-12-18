@@ -48,7 +48,12 @@ import java.util.stream.Collectors;
  */
 @RestController
 @RequestMapping("/api/pdf")
-@CrossOrigin(origins = "*", allowedHeaders = "*", methods = {RequestMethod.GET, RequestMethod.POST, RequestMethod.DELETE})
+// 仅允许本机来源跨域（Electron file:// 的 Origin 为 "null"，开发代理为 localhost），
+// 防止任意网站跨域调用本机后端接口
+@CrossOrigin(origins = {"null"},
+        originPatterns = {"http://localhost:*", "http://127.0.0.1:*", "https://localhost:*", "https://127.0.0.1:*"},
+        allowedHeaders = {"Content-Type", "Authorization", "X-PDFUtil-Token"},
+        methods = {RequestMethod.GET, RequestMethod.POST, RequestMethod.DELETE})
 public class DesktopApiController extends BaseController {
 
     private static final Logger log = LoggerFactory.getLogger(DesktopApiController.class);

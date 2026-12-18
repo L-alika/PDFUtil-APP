@@ -720,7 +720,7 @@ import { ElMessage } from 'element-plus'
 import axios from 'axios'
 import PdfDocumentPreview from '@/components/PdfDocumentPreview.vue'
 import { renderDocx, disposeDocx } from '@/utils/renderDocx'
-import { marked } from 'marked'
+import { renderMarkdown } from '@/utils/renderMarkdown'
 
 const docStore = useDocStore()
 const handlePreviewKeydown = (event) => {
@@ -832,7 +832,7 @@ const txtLineCount = computed(() => {
 const renderedMdHtml = computed(() => {
   if (!mdRaw.value) return ''
   try {
-    return marked.parse(mdRaw.value)
+    return renderMarkdown(mdRaw.value)
   } catch {
     return escapeHtml(mdRaw.value)
   }

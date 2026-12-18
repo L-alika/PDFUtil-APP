@@ -13,16 +13,16 @@ import org.springframework.stereotype.Component;
 public class MinioProperties {
 
     /** 是否启用 MinIO 存储（false 时降级为本地存储） */
-    private boolean enabled = true;
+    private boolean enabled = false;
 
     /** MinIO 服务端点 (API地址) */
     private String endpoint = "http://127.0.0.1:9000";
 
-    /** Access Key (用户名) */
-    private String accessKey = "pdfutil";
+    /** Access Key (用户名)，必须通过环境变量 MINIO_ACCESS_KEY 注入，无默认值 */
+    private String accessKey;
 
-    /** Secret Key (密码) */
-    private String secretKey = "pdfutil123456";
+    /** Secret Key (密码)，必须通过环境变量 MINIO_SECRET_KEY 注入，无默认值 */
+    private String secretKey;
 
     /** 原始文件存储桶 */
     private String bucketRaw = "pdfutil-raw";

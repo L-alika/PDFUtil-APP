@@ -4101,9 +4101,16 @@
             }
 
             try {
+                const headers = { 'Content-Type': 'application/json' };
+                if (window.electronAPI && window.electronAPI.getLocalToken) {
+                    const localToken = await window.electronAPI.getLocalToken();
+                    if (localToken) {
+                        headers['X-PDFUtil-Token'] = localToken;
+                    }
+                }
                 const response = await fetch(`${API_BASE}/api/license/unbind`, {
                     method: 'DELETE',
-                    headers: { 'Content-Type': 'application/json' }
+                    headers: headers
                 });
 
                 const result = await response.json();

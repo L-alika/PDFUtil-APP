@@ -7,6 +7,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.web.bind.annotation.*;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,7 +26,11 @@ import java.util.Map;
  */
 @RestController
 @RequestMapping("/api/license")
-@CrossOrigin(origins = "*", allowedHeaders = "*")
+// 仅允许本机来源跨域：Electron 授权页为 file://（Origin 为 "null"），
+// Vue 开发代理为 localhost。生成/解绑接口另由 LocalAccessInterceptor 保护。
+@CrossOrigin(origins = {"null"},
+        originPatterns = {"http://localhost:*", "http://127.0.0.1:*", "https://localhost:*", "https://127.0.0.1:*"},
+        allowedHeaders = {"Content-Type", "X-PDFUtil-Token", "X-Admin-Key"})
 public class LicenseController {
 
     private static final Logger log = LoggerFactory.getLogger(LicenseController.class);
@@ -155,24 +161,30 @@ public class LicenseController {
 
     /**
      * 生成授权码（管理员接口）
-     * 注意：生产环境应该添加管理员权限验证
+     *
+     * fail-closed：未配置管理员密钥（系统属性 pdfutil.admin.key 或
+     * 环境变量 PDFUTIL_ADMIN_KEY）时直接拒绝生成，不再默认放行。
+     * 管理员密钥优先从 X-Admin-Key 请求头读取，兼容请求体 adminKey 字段。
+     * 本接口同时受 LocalAccessInterceptor 的 token/回环访问控制保护。
      */
     @PostMapping("/generate")
-    public AjaxResult generateLicenseCode(@RequestBody Map<String, Object> params) {
+    public AjaxResult generateLicenseCode(@RequestBody Map<String, Object> params,
+                                          @RequestHeader(value = "X-Admin-Key", required = false) String adminKeyHeader) {
         String macAddress = (String) params.get("macAddress");
         Integer expireDays = (Integer) params.getOrDefault("expireDays", 0);
-        String adminKey = (String) params.get("adminKey");
+        String adminKey = adminKeyHeader != null ? adminKeyHeader : (String) params.get("adminKey");
 
         if (macAddress == null || macAddress.trim().isEmpty()) {
             return AjaxResult.error("MAC地址不能为空");
         }
 
-        // 安全检查：如果配置了管理员密钥，必须校验密钥
         String configuredAdminKey = System.getProperty("pdfutil.admin.key", System.getenv("PDFUTIL_ADMIN_KEY"));
-        if (configuredAdminKey != null && !configuredAdminKey.trim().isEmpty()) {
-            if (adminKey == null || !configuredAdminKey.equals(adminKey.trim())) {
-                return AjaxResult.error("无权限生成授权码：管理员密钥错误");
-            }
+        if (configuredAdminKey == null || configuredAdminKey.trim().isEmpty()) {
+            log.warn("拒绝生成授权码：未配置管理员密钥（PDFUTIL_ADMIN_KEY），接口已禁用");
+            return AjaxResult.error("授权码生成接口未启用：请先配置管理员密钥 PDFUTIL_ADMIN_KEY");
+        }
+        if (adminKey == null || !constantTimeEquals(configuredAdminKey.trim(), adminKey.trim())) {
+            return AjaxResult.error("无权限生成授权码：管理员密钥错误");
         }
 
         try {
@@ -222,5 +234,11 @@ public class LicenseController {
             log.error("解绑失败", e);
             return AjaxResult.error("解绑失败: " + e.getMessage());
         }
+    }
+
+    private boolean constantTimeEquals(String expected, String actual) {
+        return MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.UTF_8),
+                actual.getBytes(StandardCharsets.UTF_8));
     }
 }

@@ -96,7 +96,13 @@ CREATE TABLE IF NOT EXISTS sys_user (
     create_time TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
--- 默认插入管理员账号 (用户名: admin, 初始密码明文: admin123)
-INSERT INTO sys_user (username, password, nick_name, role_key, status)
-VALUES ('admin', '$2a$10$7JB720yubVSZvUI0rEqK/.VqGOZTH.ulu33dHOiBE8ByOhJIrdAu2', '系统管理员', 'admin', '0')
-ON CONFLICT (username) DO NOTHING;
+-- 不再预置默认管理员账号：公开仓库中写死默认口令（含哈希）等于公开后门，
+-- 任何拿到源码的人都能用默认口令登录。管理员账号请在部署后通过应用的
+-- 初始化流程创建，或由运维手动执行下面的示例 SQL（口令哈希请用应用的
+-- 密码哈希算法对强口令生成，切勿把真实口令/哈希提交到仓库）：
+--
+--   INSERT INTO sys_user (username, password, nick_name, role_key, status)
+--   VALUES ('<管理员用户名>', '<强口令的哈希值>', '<昵称>', 'admin', '0')
+--   ON CONFLICT (username) DO NOTHING;
+--
+-- 若旧版本已用默认管理员初始化过数据库，请立即修改该账号口令或删除该账号。

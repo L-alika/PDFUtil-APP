@@ -971,7 +971,7 @@ import { uploadServerDoc } from '@/api/doc'
 import axios from 'axios'
 import PdfDocumentPreview from '@/components/PdfDocumentPreview.vue'
 import { renderDocx, disposeDocx } from '@/utils/renderDocx'
-import { marked } from 'marked'
+import { renderMarkdown } from '@/utils/renderMarkdown'
 import DocPreviewModal from './DocPreviewModal.vue'
 
 const route = useRoute()
@@ -1255,7 +1255,7 @@ const txtLineCount = computed(() => {
 const renderedMarkdownHtml = computed(() => {
   if (!mdRawContent.value) return ''
   try {
-    return marked.parse(mdRawContent.value)
+    return renderMarkdown(mdRawContent.value)
   } catch (e) {
     return escapeHtml(mdRawContent.value)
   }

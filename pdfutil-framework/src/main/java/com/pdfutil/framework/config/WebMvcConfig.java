@@ -19,10 +19,17 @@ public class WebMvcConfig implements WebMvcConfigurer {
      */
     @Override
     public void addCorsMappings(CorsRegistry registry) {
+        // 仅允许本机来源跨域：Electron 页面为 file://（Origin 为 "null"），
+        // Vue 开发代理为 localhost。同源部署不需要 CORS。
+        // 此前 allowedOriginPatterns("*") 会让任意网站跨域调用本机后端，
+        // 并覆盖控制器上的 CORS 收紧设置，故一并收紧。
         registry.addMapping("/**")
-                .allowedOriginPatterns("*")
+                .allowedOrigins("null")
+                .allowedOriginPatterns(
+                        "http://localhost:*", "http://127.0.0.1:*",
+                        "https://localhost:*", "https://127.0.0.1:*")
                 .allowedMethods("GET", "POST", "PUT", "DELETE", "OPTIONS")
-                .allowedHeaders("*")
+                .allowedHeaders("Content-Type", "Authorization", "X-PDFUtil-Token", "X-Admin-Key")
                 .allowCredentials(false)
                 .maxAge(3600);
     }
