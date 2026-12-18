@@ -299,6 +299,10 @@ function renderQc() {
             <span class="material-symbols-outlined text-sm">description</span>
             元数据模板
         </button>
+        <button id="topTabToolbox" class="flex-1 px-6 py-3 text-sm font-medium text-slate-500 hover:text-slate-700 border-b-2 border-transparent flex items-center justify-center gap-2">
+            <span class="material-symbols-outlined text-sm">construction</span>
+            PDF 工具箱
+        </button>
     </div>
 
     <!-- Main Content -->
@@ -1104,6 +1108,26 @@ function renderQc() {
                 <div id="metaResult" class="text-sm text-slate-600"></div>
             </div>
         </div>
+        <!-- PDF 工具箱区块 -->
+        <div id="toolboxSection" class="flex-1 flex flex-col overflow-hidden" style="display: none;">
+            <div class="flex-1 p-6 overflow-auto">
+                <h3 class="text-base font-bold text-slate-900 mb-1">PDF 工具箱</h3>
+                <p class="text-sm text-slate-500 mb-4">压缩、加密/解密、水印、页码、书签、页面操作；输出新文件不覆盖源文件。完整参数在 Web 端「PDF 工具箱」页。</p>
+                <div class="flex gap-2 mb-3 flex-wrap items-center">
+                    <select id="tbOp" class="border border-border rounded-xl px-3 py-2 text-sm">
+                        <option value="compress">压缩</option><option value="encrypt">加密</option>
+                        <option value="decrypt">解密</option><option value="watermark">水印</option>
+                        <option value="pagenumber">页码</option><option value="bookmarks">书签（按文件名）</option>
+                        <option value="rotate">旋转</option><option value="delete-pages">删除页</option>
+                        <option value="extract-pages">提取页</option><option value="reorder">调整顺序</option>
+                    </select>
+                    <input id="tbDir" type="text" class="flex-1 border border-border rounded-xl px-3 py-2 text-sm" placeholder="输入目录（递归收集 PDF）" />
+                    <input id="tbParam" type="text" class="w-64 border border-border rounded-xl px-3 py-2 text-sm" placeholder="参数：水印文字/页码表达式/密码" />
+                    <button id="tbRunBtn" class="px-4 py-2 bg-primary hover:bg-primary-hover text-white font-semibold rounded-xl text-sm">执行</button>
+                </div>
+                <div id="tbResult" class="text-sm text-slate-600"></div>
+            </div>
+        </div>
     </main>
 
     <!-- 转换中遮罩层 -->
@@ -1190,6 +1214,8 @@ function renderQc() {
         const proofSection = document.getElementById('proofSection');
         const topTabMeta = document.getElementById('topTabMeta');
         const metaSection = document.getElementById('metaSection');
+        const topTabToolbox = document.getElementById('topTabToolbox');
+        const toolboxSection = document.getElementById('toolboxSection');
         const archiveMetadataPanel = document.getElementById('archiveMetadataPanel');
         const archiveFileList = document.getElementById('archiveFileList');
         const addArchiveFilesBtn = document.getElementById('addArchiveFilesBtn');
@@ -1487,6 +1513,8 @@ function renderQc() {
             topTabQc.addEventListener('click', () => switchTopTab('qc'));
             topTabProof.addEventListener('click', () => switchTopTab('proof'));
             topTabMeta.addEventListener('click', () => switchTopTab('meta'));
+            topTabToolbox.addEventListener('click', () => switchTopTab('toolbox'));
+            document.getElementById('tbRunBtn').addEventListener('click', runToolbox);
         }
 
         // 切换顶层标签（PDF转换 / 批量复制 / 统计信息 / 档案著录）
@@ -1495,7 +1523,7 @@ function renderQc() {
             const topTabBar = document.getElementById('topTabBar');
 
             // 重置所有标签样式
-            [topTabPdf, topTabCopy, topTabStats, topTabArchive, topTabTasks, topTabQc, topTabProof, topTabMeta].forEach(el => {
+            [topTabPdf, topTabCopy, topTabStats, topTabArchive, topTabTasks, topTabQc, topTabProof, topTabMeta, topTabToolbox].forEach(el => {
                 el.classList.remove('text-primary', 'border-primary', 'bg-white');
                 el.classList.add('text-slate-500', 'border-transparent');
             });
@@ -1510,6 +1538,7 @@ function renderQc() {
             qcSection.style.display = 'none';
             proofSection.style.display = 'none';
             metaSection.style.display = 'none';
+            toolboxSection.style.display = 'none';
             if (archiveMetadataPanel) archiveMetadataPanel.classList.add('hidden');
 
             if (tab === 'pdf') {
@@ -1568,7 +1597,38 @@ function renderQc() {
                 if (settingsPanel) settingsPanel.style.display = 'none';
                 if (topTabBar) topTabBar.classList.add('right-0');
                 loadMetadataOverview();
+            } else if (tab === 'toolbox') {
+                topTabToolbox.classList.add('text-primary', 'border-primary', 'bg-white');
+                topTabToolbox.classList.remove('text-slate-500', 'border-transparent');
+                toolboxSection.style.display = '';
+                if (settingsPanel) settingsPanel.style.display = 'none';
+                if (topTabBar) topTabBar.classList.add('right-0');
             }
+        }
+
+        async function runToolbox() {
+            const op = document.getElementById('tbOp').value;
+            const dir = document.getElementById('tbDir').value.trim();
+            const param = document.getElementById('tbParam').value.trim();
+            const el = document.getElementById('tbResult');
+            if (!dir) { el.textContent = '请输入目录'; return; }
+            const body = { operation: op, inputDir: dir };
+            if (op === 'watermark') body.watermarkText = param;
+            else if (op === 'encrypt') body.userPassword = param;
+            else if (op === 'decrypt') body.password = param;
+            else if (op === 'bookmarks') body.bookmarksFromFilename = true;
+            else if (['rotate','delete-pages','extract-pages','reorder'].includes(op)) body.pages = param || null;
+            el.textContent = '处理中…';
+            try {
+                const headers = await qcHeaders();
+                const res = await fetch(API_BASE + '/api/pdf/toolbox/execute', { method: 'POST', headers, body: JSON.stringify(body) });
+                const json = await res.json();
+                if (json.code !== 200) throw new Error(json.msg || '执行失败');
+                const d = json.data;
+                el.innerHTML = '<div class="mb-2">共 ' + d.total + ' 个，成功 ' + d.succeeded + '，失败 ' + d.failed + '</div>'
+                    + d.results.map(r => '<div class="py-1 border-b border-border">' + qcEsc(r.fileName) + '：'
+                    + (r.success ? '<span class="text-green-600">成功</span> ' + qcEsc(r.outputPath || '') : '<span class="text-red-600">失败</span> ' + qcEsc(r.message || '')) + '</div>').join('');
+            } catch (e) { el.textContent = e.message; }
         }
 
         function initArchiveCatalog() {
