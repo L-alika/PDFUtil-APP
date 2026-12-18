@@ -112,6 +112,12 @@ public final class TableClusterer {
             List<List<Item>> cells = new ArrayList<>();
             for (int i = 0; i < columns.size(); i++) cells.add(new ArrayList<>());
             for (Item it : row) {
+                // 超宽标题行不参与列形成，填格时固定落第一列：按最大重叠分配的话，
+                // 标题从后面列上方开始时会落到第 2 列之后，预览/导出错位。
+                if (it.width() > wideThreshold) {
+                    cells.get(0).add(it);
+                    continue;
+                }
                 int best = 0, bestOverlap = Integer.MIN_VALUE;
                 for (int i = 0; i < columns.size(); i++) {
                     int[] col = columns.get(i);

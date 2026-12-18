@@ -597,7 +597,7 @@ public class FolderWatchService {
             }
         }
         List<File> candidates = new ArrayList<>();
-        collectFiles(rule, source, candidates, manual, now);
+        collectFiles(rule, source, candidates, manual, now, new int[]{0});
         List<File> ready = new ArrayList<>();
         Map<String, String> readyHashes = new HashMap<>();
         for (File file : candidates) {
@@ -618,14 +618,18 @@ public class FolderWatchService {
             synchronized (lock) {
                 entry = processed.get(k);
             }
+            // 退避截止不看大小/时间是否变化：处置时发现源文件被替换（大小/时间已变）
+            // 转 FAILED 后，记录里还是旧版本元数据，若只在元数据相同时才拦，
+            // 新版本过稳定检测就立即重提，绕过退避、快速耗尽处置重试次数。
+            if (entry != null && "FAILED".equals(entry.getStatus())
+                    && entry.getNextRetryAt() > now && !manual) {
+                continue;
+            }
             if (entry != null && entry.getSize() == size && entry.getMtime() == mtime) {
                 if ("DONE".equals(entry.getStatus())
                         || "SUBMITTED".equals(entry.getStatus())
                         || "FAILED_FINAL".equals(entry.getStatus())) {
                     stability.remove(k);
-                    continue;
-                }
-                if ("FAILED".equals(entry.getStatus()) && entry.getNextRetryAt() > now && !manual) {
                     continue;
                 }
             }
@@ -738,8 +742,15 @@ public class FolderWatchService {
         }
     }
 
-    private void collectFiles(WatchRule rule, File dir, List<File> out, boolean manual, long now) {
-        if (out.size() >= 5000) {
+    /**
+     * counted[0] 为本轮计入 5000 上限的候选数。元数据未变的
+     * DONE_DISPOSITION_FAILED 文件仍要收集（scanRule 靠哈希判断是否被同大小/
+     * 同时间替换），但不计入上限：否则靠前子目录里 5000 个未变化的处置失败
+     * 文件占满名额，后面子目录的新文件每轮都扫不到。
+     */
+    private void collectFiles(WatchRule rule, File dir, List<File> out, boolean manual, long now,
+                              int[] counted) {
+        if (counted[0] >= 5000) {
             return;
         }
         File[] items = dir.listFiles();
@@ -769,7 +780,7 @@ public class FolderWatchService {
                 if (item.getName().startsWith(".")) {
                     continue;
                 }
-                collectFiles(rule, item, out, manual, now);
+                collectFiles(rule, item, out, manual, now, counted);
             } else if (item.isFile()) {
                 String name = item.getName();
                 if (name.startsWith(".") || name.startsWith("~$")) {
@@ -790,20 +801,36 @@ public class FolderWatchService {
                 // 每轮都占满名额，后面的子目录永远扫不到（饿死）。
                 // 上限只约束本轮可处理候选，处理完一批下一轮自然推进到后面。
                 String path = canonical(item);
+                boolean uncounted = false;
                 if (path != null) {
                     WatchRule.ProcessedEntry entry;
                     synchronized (lock) {
                         entry = processed.get(key(rule.getId(), path));
                     }
-                    if (entry != null && entry.getSize() == item.length()
-                            && entry.getMtime() == item.lastModified()
-                            && ("DONE".equals(entry.getStatus())
-                            || "FAILED_FINAL".equals(entry.getStatus())
-                            || "SUBMITTED".equals(entry.getStatus())
-                            || ("FAILED".equals(entry.getStatus())
-                                    && entry.getNextRetryAt() > now && !manual))) {
+                    // 退避中的 FAILED 不收集，且不看元数据是否变化（源文件被替换
+                    // 大小/时间已变时同样要等退避，理由见 scanRule）。
+                    if (entry != null && "FAILED".equals(entry.getStatus())
+                            && entry.getNextRetryAt() > now && !manual) {
                         continue;
                     }
+                    if (entry != null && entry.getSize() == item.length()
+                            && entry.getMtime() == item.lastModified()) {
+                        if ("DONE".equals(entry.getStatus())
+                                || "FAILED_FINAL".equals(entry.getStatus())
+                                || "SUBMITTED".equals(entry.getStatus())) {
+                            continue;
+                        }
+                        if ("DONE_DISPOSITION_FAILED".equals(entry.getStatus())) {
+                            // 收集但不占上限，scanRule 哈希核对未变才丢弃
+                            uncounted = true;
+                        }
+                    }
+                }
+                if (!uncounted) {
+                    if (counted[0] >= 5000) {
+                        continue;
+                    }
+                    counted[0]++;
                 }
                 out.add(item);
             }

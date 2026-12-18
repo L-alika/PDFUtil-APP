@@ -59,9 +59,11 @@ async function recognize() {
   const paths = filesText.value.split('\n').map(s => s.trim()).filter(Boolean)
   if (!paths.length) { message.value = '请先填文件路径'; return }
   loading.value = true
-  message.value = ''
+  message.value = paths.length > 1 ? `批量识别 ${paths.length} 个文件，页数多时可能需要数分钟，请勿重复点击` : '识别中，页数多时可能需要数分钟'
   try {
-    const res = await request.post('/pdf/table/recognize', { paths })
+    // 后端单文件 OCR 超时至少 300 秒（按页数放大），前端不能用共享的 30 秒超时，
+    // 否则批量/多页识别超过 30 秒就报失败、拿不到结果。与校对台一致给 30 分钟。
+    const res = await request.post('/pdf/table/recognize', { paths }, { timeout: 1800000 })
     const results = res.data?.results || res.results || []
     sheets.value = []
     const errors = []
