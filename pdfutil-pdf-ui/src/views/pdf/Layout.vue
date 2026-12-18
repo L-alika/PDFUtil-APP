@@ -69,6 +69,20 @@
               </span>
               <span class="text-[10px] px-1.5 py-0.5 rounded-md bg-brand-50 text-brand-600 font-medium">OCR</span>
             </button>
+
+            <button
+              type="button"
+              class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-[13px] font-medium transition-craft cursor-pointer"
+              :class="currentRoute.includes('/pdf/qc') ? 'bg-brand-50 text-brand-600 shadow-craft-sm border border-brand-100' : 'text-ink-secondary hover:bg-canvas-hover hover:text-ink-primary'"
+              @click="navigateQc"
+            >
+              <span class="flex items-center gap-2.5">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/>
+                </svg>
+                <span>转换前质检</span>
+              </span>
+            </button>
           </nav>
 
           <!-- Divider -->
@@ -1039,6 +1053,10 @@ const navigateAllFiles = () => {
 
 const navigateSearchHall = () => {
   router.push('/pdf/search')
+}
+
+const navigateQc = () => {
+  router.push('/pdf/qc')
 }
 
 const selectFolder = (id) => {

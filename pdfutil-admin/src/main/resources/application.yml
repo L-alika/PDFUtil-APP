@@ -50,6 +50,22 @@ pdfutil:
     ocrmypdfLanguage: chi_sim+chi_tra+eng
     # LibreOffice配置（用于Office文档转换）
     libreofficePath: ${LIBREOFFICE_PATH:libreoffice}
+  # 转换前质检阈值（与上方 DPI 配置对齐：200 警告 / 150 不合格）
+  qc:
+    dpiWarn: ${QC_DPI_WARN:200}
+    dpiFail: ${QC_DPI_FAIL:150}
+    blankNonWhiteRatio: ${QC_BLANK_RATIO:0.001}
+    nearBlankNonWhiteRatio: ${QC_NEAR_BLANK_RATIO:0.01}
+    blurFailVariance: ${QC_BLUR_FAIL:100}
+    blurWarnVariance: ${QC_BLUR_WARN:500}
+    # 倾斜检测为实验性（投影法），默认关
+    skewEnabled: ${QC_SKEW_ENABLED:false}
+    skewWarnDegrees: ${QC_SKEW_WARN:1.0}
+    skewFailDegrees: ${QC_SKEW_FAIL:3.0}
+    maxPagesPerPdf: ${QC_MAX_PAGES_PER_PDF:100}
+    pdfPageWarn: ${QC_PDF_PAGE_WARN:1000}
+    syncThreshold: ${QC_SYNC_THRESHOLD:20}
+    maxFiles: ${QC_MAX_FILES:5000}
 
   # MinIO 对象存储默认配置
   minio:

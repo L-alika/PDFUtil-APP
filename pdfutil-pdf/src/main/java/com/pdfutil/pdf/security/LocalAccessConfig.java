@@ -27,7 +27,8 @@ public class LocalAccessConfig implements WebMvcConfigurer {
                 .addPathPatterns(
                         "/api/server/doc/**",
                         "/api/license/generate",
-                        "/api/license/unbind"
+                        "/api/license/unbind",
+                        "/api/pdf/qc/**"
                 );
     }
 }

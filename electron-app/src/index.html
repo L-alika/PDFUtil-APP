@@ -24,6 +24,92 @@
                 },
             },
         }
+
+        // ==================== 转换前质检 ====================
+        let qcJob = null;
+        let qcFilter = 'ALL';
+        let qcTimer = null;
+        async function qcHeaders() {
+            const headers = { 'Content-Type': 'application/json' };
+            if (window.electronAPI && window.electronAPI.getLocalToken) {
+                const t = await window.electronAPI.getLocalToken();
+                if (t) headers['X-PDFUtil-Token'] = t;
+            }
+            return headers;
+        }
+        function qcStatusCn(s) { return s === 'FAIL' ? '不合格' : s === 'WARN' ? '警告' : '通过'; }
+        function qcColor(s) { return s === 'FAIL' ? 'text-red-600' : s === 'WARN' ? 'text-amber-600' : 'text-green-600'; }
+        function qcEsc(v) {
+            return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        }
+        function renderQc() {
+            const summaryEl = document.getElementById('qcSummary');
+            const resultEl = document.getElementById('qcResult');
+            if (!qcJob) { summaryEl.innerHTML = ''; resultEl.innerHTML = ''; return; }
+            const sm = qcJob.summary;
+            summaryEl.innerHTML = [['总数', sm.total, ''], ['通过', sm.pass, 'text-green-600'], ['警告', sm.warn, 'text-amber-600'], ['不合格', sm.fail, 'text-red-600']]
+                .map(([label, n, cls]) => `<div class="border border-border rounded-xl px-4 py-3"><div class="text-xs text-slate-500">${label}</div><div class="text-xl font-bold ${cls}">${n}</div></div>`).join('')
+                + (qcJob.status === 'RUNNING' ? `<div class="flex items-center text-sm text-slate-500">质检中 ${qcJob.results.length}/${sm.total}…</div>` : '');
+            const rows = qcJob.results.filter(r => qcFilter === 'ALL' || r.status === qcFilter);
+            resultEl.innerHTML = '<table class="w-full border-collapse"><thead><tr class="text-left border-b border-border"><th class="py-2">文件</th><th>结论</th><th>问题项</th></tr></thead><tbody>'
+                + rows.map(r => {
+                    const issues = r.checks.filter(c => c.status !== 'PASS');
+                    return `<tr class="border-b border-border align-top"><td class="py-2 pr-2"><div>${qcEsc(r.fileName)}</div><div class="text-xs text-slate-400 break-all">${qcEsc(r.path)}</div></td>`
+                        + `<td class="${qcColor(r.status)} font-medium">${qcStatusCn(r.status)}</td>`
+                        + `<td>${issues.length ? issues.map(c => `<div class="text-xs"><span class="${qcColor(c.status)}">${qcStatusCn(c.status)}</span> ${qcEsc(c.name)}：${qcEsc(c.measured)}${c.message ? '（' + qcEsc(c.message) + '）' : ''}</div>`).join('') : '<span class="text-xs text-slate-400">全部通过</span>'}</td></tr>`;
+                }).join('')
+                + '</tbody></table>';
+            document.getElementById('qcExportBtn').style.display = qcJob.status === 'COMPLETED' ? '' : 'none';
+        }
+        document.querySelectorAll('.qc-filter-btn').forEach(btn => {
+            btn.addEventListener('click', () => { qcFilter = btn.dataset.qcFilter; renderQc(); });
+        });
+        document.getElementById('qcStartBtn').addEventListener('click', async () => {
+            const path = document.getElementById('qcPath').value.trim();
+            if (!path) { showNotification('请输入目录或文件路径', 'error'); return; }
+            const btn = document.getElementById('qcStartBtn');
+            btn.disabled = true;
+            try {
+                const resp = await fetch(`${API_BASE}/api/pdf/qc/jobs`, {
+                    method: 'POST', headers: await qcHeaders(),
+                    body: JSON.stringify({ path, recursive: document.getElementById('qcRecursive').checked })
+                });
+                const data = await resp.json();
+                if (data.code !== 0 && data.code !== 200) throw new Error(data.msg || '质检提交失败');
+                qcJob = data.data;
+                renderQc();
+                clearInterval(qcTimer);
+                if (qcJob.status === 'RUNNING') {
+                    qcTimer = setInterval(async () => {
+                        try {
+                            const r = await fetch(`${API_BASE}/api/pdf/qc/jobs/${qcJob.id}`, { headers: await qcHeaders() });
+                            const d = await r.json();
+                            if (d.code === 0 || d.code === 200) {
+                                qcJob = d.data;
+                                renderQc();
+                                if (qcJob.status !== 'RUNNING') { clearInterval(qcTimer); btn.disabled = false; }
+                            }
+                        } catch (e) { clearInterval(qcTimer); btn.disabled = false; }
+                    }, 2000);
+                } else {
+                    btn.disabled = false;
+                }
+            } catch (e) {
+                showNotification(e.message || '质检提交失败', 'error');
+                btn.disabled = false;
+            }
+        });
+        document.getElementById('qcExportBtn').addEventListener('click', async () => {
+            if (!qcJob) return;
+            const resp = await fetch(`${API_BASE}/api/pdf/qc/jobs/${qcJob.id}/export`, { headers: await qcHeaders() });
+            const blob = await resp.blob();
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `preflight-qc-${qcJob.id}.csv`;
+            a.click();
+            URL.revokeObjectURL(url);
+        });
     </script>
     <style>
         .material-symbols-outlined {
@@ -147,6 +233,10 @@
         <button id="topTabArchive" class="flex-1 px-6 py-3 text-sm font-medium text-slate-500 hover:text-slate-700 border-b-2 border-transparent flex items-center justify-center gap-2">
             <span class="material-symbols-outlined text-sm">fact_check</span>
             档案著录
+        </button>
+        <button id="topTabQc" class="flex-1 px-6 py-3 text-sm font-medium text-slate-500 hover:text-slate-700 border-b-2 border-transparent flex items-center justify-center gap-2">
+            <span class="material-symbols-outlined text-sm">rule</span>
+            转换前质检
         </button>
     </div>
 
@@ -871,6 +961,28 @@
                 </div>
             </div>
         </div>
+
+        <!-- 转换前质检区块 -->
+        <div id="qcSection" class="flex-1 flex flex-col overflow-hidden" style="display: none;">
+            <div class="flex-1 p-6 overflow-auto">
+                <h3 class="text-base font-bold text-slate-900 mb-1">转换前质检</h3>
+                <p class="text-sm text-slate-500 mb-4">对图片/PDF 做完整性、分辨率、空白页、模糊等检测，转换前找出需重扫的文件。</p>
+                <div class="flex gap-2 mb-4">
+                    <input id="qcPath" type="text" class="flex-1 border border-border rounded-xl px-3 py-2 text-sm" placeholder="输入目录或文件路径，如 D:\scans\2026" />
+                    <label class="flex items-center gap-1 text-sm text-slate-600"><input id="qcRecursive" type="checkbox" checked />含子目录</label>
+                    <button id="qcStartBtn" class="px-4 py-2 bg-primary hover:bg-primary-hover text-white font-semibold rounded-xl text-sm">开始质检</button>
+                    <button id="qcExportBtn" class="px-4 py-2 border border-border rounded-xl text-sm" style="display:none;">导出 CSV</button>
+                </div>
+                <div id="qcSummary" class="flex gap-3 mb-4"></div>
+                <div class="flex gap-2 mb-3" id="qcFilters">
+                    <button data-qc-filter="ALL" class="qc-filter-btn px-3 py-1 rounded-full border border-border text-sm">全部</button>
+                    <button data-qc-filter="FAIL" class="qc-filter-btn px-3 py-1 rounded-full border border-border text-sm">只看不合格</button>
+                    <button data-qc-filter="WARN" class="qc-filter-btn px-3 py-1 rounded-full border border-border text-sm">只看警告</button>
+                    <button data-qc-filter="PASS" class="qc-filter-btn px-3 py-1 rounded-full border border-border text-sm">只看通过</button>
+                </div>
+                <div id="qcResult" class="text-sm text-slate-600"></div>
+            </div>
+        </div>
     </main>
 
     <!-- 转换中遮罩层 -->
@@ -949,6 +1061,8 @@
         const batchCopySection = document.getElementById('batchCopySection');
         const statsSection = document.getElementById('statsSection');
         const archiveSection = document.getElementById('archiveSection');
+        const topTabQc = document.getElementById('topTabQc');
+        const qcSection = document.getElementById('qcSection');
         const archiveMetadataPanel = document.getElementById('archiveMetadataPanel');
         const archiveFileList = document.getElementById('archiveFileList');
         const addArchiveFilesBtn = document.getElementById('addArchiveFilesBtn');
@@ -1242,6 +1356,7 @@
             topTabCopy.addEventListener('click', () => switchTopTab('copy'));
             topTabStats.addEventListener('click', () => switchTopTab('stats'));
             topTabArchive.addEventListener('click', () => switchTopTab('archive'));
+            topTabQc.addEventListener('click', () => switchTopTab('qc'));
         }
 
         // 切换顶层标签（PDF转换 / 批量复制 / 统计信息 / 档案著录）
@@ -1250,7 +1365,7 @@
             const topTabBar = document.getElementById('topTabBar');
 
             // 重置所有标签样式
-            [topTabPdf, topTabCopy, topTabStats, topTabArchive].forEach(el => {
+            [topTabPdf, topTabCopy, topTabStats, topTabArchive, topTabQc].forEach(el => {
                 el.classList.remove('text-primary', 'border-primary', 'bg-white');
                 el.classList.add('text-slate-500', 'border-transparent');
             });
@@ -1260,6 +1375,7 @@
             batchCopySection.style.display = 'none';
             statsSection.style.display = 'none';
             archiveSection.style.display = 'none';
+            qcSection.style.display = 'none';
             if (archiveMetadataPanel) archiveMetadataPanel.classList.add('hidden');
 
             if (tab === 'pdf') {
@@ -1290,6 +1406,12 @@
                 if (archiveMetadataPanel) archiveMetadataPanel.classList.remove('hidden');
                 if (topTabBar) topTabBar.classList.add('right-0');
                 refreshArchiveFileOptions();
+            } else if (tab === 'qc') {
+                topTabQc.classList.add('text-primary', 'border-primary', 'bg-white');
+                topTabQc.classList.remove('text-slate-500', 'border-transparent');
+                qcSection.style.display = '';
+                if (settingsPanel) settingsPanel.style.display = 'none';
+                if (topTabBar) topTabBar.classList.add('right-0');
             }
         }
 
