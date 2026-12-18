@@ -590,7 +590,8 @@ public class MetadataService {
         } else if (req.folderId != null) {
             // 全量取后按文件夹过滤，避免分页上限截掉旧文档
             for (DocInfo d : docInfoDao.findAll())
-                if ("ALL".equalsIgnoreCase(req.folderId) || req.folderId.equals(d.getFolderId()))
+                if (req.folderId.trim().isEmpty() || "ALL".equalsIgnoreCase(req.folderId)
+                        || req.folderId.equals(d.getFolderId()))
                     docs.add(d);
         }
         return docs;
