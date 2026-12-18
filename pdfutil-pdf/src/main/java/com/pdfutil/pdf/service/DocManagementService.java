@@ -428,6 +428,23 @@ public class DocManagementService {
                 Map<String, Object> esResult = esSearchService.search(keyword, archiveCode, null, pageNum, pageSize);
                 if (esResult != null && esResult.containsKey("total") && ((Number) esResult.get("total")).intValue() > 0) {
                     esResult.put("backend", "es");
+                    // ES 查询未含元数据过滤，返回前按著录过滤，避免不符合条件的结果露出
+                    if (metadataService != null && esResult.get("items") instanceof List) {
+                        @SuppressWarnings("unchecked")
+                        List<Map<String, Object>> items = (List<Map<String, Object>>) esResult.get("items");
+                        items.removeIf(item -> {
+                            Map<String, String> mv = metadataService.valuesByDocIds(
+                                    Collections.singletonList(String.valueOf(item.get("docId"))))
+                                    .get(String.valueOf(item.get("docId")));
+                            if (mv == null) mv = Collections.emptyMap();
+                            if (!matchFilter(mv.get("retention"), f.get("retention"))) return true;
+                            if (!matchFilter(mv.get("securityLevel"), f.get("securityLevel"))) return true;
+                            String dd = mv.get("docDate");
+                            if (f.get("docDateFrom") != null && (dd == null || dd.compareTo(f.get("docDateFrom")) < 0)) return true;
+                            return f.get("docDateTo") != null && (dd == null || dd.compareTo(f.get("docDateTo")) > 0);
+                        });
+                        esResult.put("total", items.size());
+                    }
                     return esResult;
                 }
             } catch (Exception e) {

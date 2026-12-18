@@ -293,8 +293,12 @@ const handleSearch = async () => {
 
   const hits = []
 
+  // 有元数据过滤时以服务端结果为准，本地缓存命中不做过滤会漏出不符合条件的文档
+  const hasMetaFilter = !!(filterArchiveCode.value.trim() || filterRetention.value || filterSecurity.value
+    || filterDateFrom.value || filterDateTo.value)
+
   // 1. 本地精准匹配（文件名与已缓存正文）
-  docStore.documents.forEach(doc => {
+  if (!hasMetaFilter) docStore.documents.forEach(doc => {
     if (!allowedFolderIds.includes(doc.folderId)) return
     const docName = doc.fileName || doc.name || ''
     const nameMatched = docName.toLowerCase().includes(kwLower)

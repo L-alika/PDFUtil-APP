@@ -1663,6 +1663,13 @@ function renderQc() {
             } catch (e) { el.textContent = e.message; }
         }
 
+        // 片段只保留可信高亮标签 em，其余 HTML 转义（ES 后端片段含原文标记时防注入）
+        function ftSafeSnippet(html) {
+            if (!html) return '';
+            return String(html).split(/(<\/?em>)/g).map(part =>
+                (part === '<em>' || part === '</em>') ? part : qcEsc(part)).join('');
+        }
+
         async function runFulltextSearch() {
             const kw = document.getElementById('ftKeyword').value.trim();
             const ac = document.getElementById('ftArchiveCode').value.trim();
@@ -1681,8 +1688,8 @@ function renderQc() {
                     + items.map(it => '<div class="py-2 border-b border-border"><div class="font-semibold text-slate-800">'
                     + qcEsc(it.title || it.fileName || '') + ' <span class="text-slate-400 font-normal">' + qcEsc(it.archiveCode || '')
                     + ' · 命中页 ' + qcEsc((it.hitPages || [it.pageNum || 1]).join(',')) + '</span></div>'
-                    + (it.snippets && it.snippets.length ? it.snippets.map(sn => '<div class="text-slate-600">第' + sn.pageNum + '页：' + sn.html + '</div>').join('')
-                        : '<div class="text-slate-600">' + (it.snippet || '') + '</div>') + '</div>').join('');
+                    + (it.snippets && it.snippets.length ? it.snippets.map(sn => '<div class="text-slate-600">第' + sn.pageNum + '页：' + ftSafeSnippet(sn.html) + '</div>').join('')
+                        : '<div class="text-slate-600">' + ftSafeSnippet(it.snippet) + '</div>') + '</div>').join('');
             } catch (e) { el.textContent = e.message; }
         }
 
