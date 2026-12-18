@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """
 RapidOCR 高性能OCR包装脚本
-支持PP-OCRv4和PP-OCRv5模型自动切换
+支持PP-OCRv6（默认）、PP-OCRv5和PP-OCRv4模型自动切换
+v6 为百度飞桨 PP-OCRv6 medium（检测+识别），模型文件缺失时依次回退 v5、v4
 完全离线运行，无需PaddlePaddle
 
 用法:
@@ -12,7 +13,7 @@ RapidOCR 高性能OCR包装脚本
 
 环境变量:
     RAPIDOCR_MODEL_DIR: 自定义模型目录
-    RAPIDOCR_MODEL_VERSION: 强制使用 v4 或 v5
+    RAPIDOCR_MODEL_VERSION: 强制使用 v6（默认）/ v5 / v4，非法值忽略并自动检测
     RAPIDOCR_THREAD_NUM: 推理线程数（默认4）
 
 输出格式（与paddleocr_wrapper.py兼容）:
@@ -21,7 +22,7 @@ RapidOCR 高性能OCR包装脚本
             [{"text": "...", "text_region": [[x,y],...], "confidence": 0.99}, ...]
         ],
         "page_count": N,
-        "model_version": "v4|v5",
+        "model_version": "v6|v5|v4",
         "total_time": 1.23
     }
 """
@@ -51,8 +52,28 @@ DEFAULT_MODEL_DIR = PROJECT_ROOT / "models" / "rapidocr"
 CUSTOM_MODEL_DIR = os.environ.get('RAPIDOCR_MODEL_DIR')
 MODEL_DIR = Path(CUSTOM_MODEL_DIR) if CUSTOM_MODEL_DIR else DEFAULT_MODEL_DIR
 
-# 模型版本配置
-FORCE_VERSION = os.environ.get('RAPIDOCR_MODEL_VERSION')
+# 模型版本配置：默认 v6，模型缺失时自动回退 v5 -> v4
+SUPPORTED_VERSIONS = ("v6", "v5", "v4")
+DEFAULT_VERSION = "v6"
+
+
+def _normalize_version(raw):
+    """校验强制版本配置，非法值告警后忽略（返回 None 走自动检测）。"""
+    if raw is None:
+        return None
+    value = str(raw).strip().lower()
+    if not value:
+        return None
+    if value in SUPPORTED_VERSIONS:
+        return value
+    print(f"[WARNING] RAPIDOCR_MODEL_VERSION={raw!r} 不合法，"
+          f"可选值 {'/'.join(SUPPORTED_VERSIONS)}，已忽略并自动检测模型",
+          file=sys.stderr)
+    return None
+
+
+FORCE_VERSION = _normalize_version(
+    os.environ.get('RAPIDOCR_MODEL_VERSION') or os.environ.get('OCR_MODEL_VERSION'))
 THREAD_NUM = int(os.environ.get('RAPIDOCR_THREAD_NUM', '4'))
 
 # OCR引擎单例
@@ -125,7 +146,10 @@ def get_model_paths(version=None):
             "det": MODEL_DIR / "ch_PP-OCRv6_medium_det_infer.onnx",
             "rec": MODEL_DIR / "ch_PP-OCRv6_medium_rec_infer.onnx",
             "cls": MODEL_DIR / "ch_ppocr_mobile_v2.0_cls_infer.onnx",
-            "dict": None,  # V6字典已嵌入模型
+            # v6 ONNX 是否嵌入字典无法从仓库核实（LFS 指针），显式传字符集
+            # ppocr_keys_v6.txt（18708 条，与 PP-OCRv6_medium_rec/inference.yml
+            # 的 character_dict 一致），避免字典缺失导致识别乱码
+            "dict": MODEL_DIR / "ppocr_keys_v6.txt",
         }
     elif version == "v5":
         return {
@@ -150,17 +174,28 @@ def check_models():
     
     missing = []
     for key, path in paths.items():
-        if key == "dict":
-            continue
         if path and not path.exists():
             missing.append(path.name)
-    
+
     if missing:
         print(f"[ERROR] 缺少模型文件: {missing}", file=sys.stderr)
         print(f"[INFO] 模型目录: {MODEL_DIR}", file=sys.stderr)
-        print(f"[INFO] 请运行以下命令下载模型:", file=sys.stderr)
-        print(f"       python scripts/setup_v5_models.py", file=sys.stderr)
+        print("[INFO] 请确认 models/rapidocr 下模型完整（Git 仓库中为 LFS 文件，"
+              "需 git lfs pull 拉取真实模型）", file=sys.stderr)
         return False
+
+    # LFS 指针文件不是真模型，提前报错而不是初始化时才失败
+    for key in ("det", "rec", "cls"):
+        path = paths.get(key)
+        if path and path.exists() and path.stat().st_size < 1024:
+            try:
+                head = path.read_bytes()[:64]
+            except OSError:
+                head = b""
+            if b"git-lfs" in head:
+                print(f"[ERROR] {path.name} 是 Git LFS 指针文件而非真实模型，"
+                      "请先 git lfs pull 或放入完整模型文件", file=sys.stderr)
+                return False
     
     return True
 
@@ -196,9 +231,14 @@ def get_ocr_engine():
             "thread_num": THREAD_NUM,
         }
 
-        # V4需要指定字典路径，V5字典已嵌入模型
-        if version == "v4" and paths["dict"] and paths["dict"].exists():
+        # v6/v4 显式传字符集文件；v5 字典由 convert_v5_to_onnx.py 嵌入
+        # ONNX metadata，rapidocr_onnxruntime 会自动读取
+        if paths["dict"] and paths["dict"].exists():
             init_params["rec_keys_path"] = str(paths["dict"])
+            print(f"[INFO] 识别字典: {paths['dict']}", file=sys.stderr, flush=True)
+        elif version in ("v6", "v4"):
+            print(f"[WARNING] {version} 字典文件缺失: {paths['dict']}，"
+                  "将尝试读取模型内嵌字典，识别可能乱码", file=sys.stderr, flush=True)
 
         _ocr_engine = RapidOCR(**init_params)
         
@@ -330,7 +370,10 @@ def version_mode():
         version_info = {
             "rapidocr_version": getattr(rapidocr_onnxruntime, "__version__", "unknown"),
             "model_version": detect_model_version(),
+            "default_model_version": DEFAULT_VERSION,
+            "supported_model_versions": list(SUPPORTED_VERSIONS),
             "model_dir": str(MODEL_DIR),
+            "rec_keys_path": str(get_model_paths()["dict"]) if get_model_paths()["dict"] else None,
             "thread_num": THREAD_NUM,
             "python_version": sys.version
         }
@@ -350,7 +393,7 @@ def main():
         print("", file=sys.stderr)
         print("Environment Variables:", file=sys.stderr)
         print("       RAPIDOCR_MODEL_DIR: 模型目录", file=sys.stderr)
-        print("       RAPIDOCR_MODEL_VERSION: v4 或 v5", file=sys.stderr)
+        print("       RAPIDOCR_MODEL_VERSION: v6（默认）/ v5 / v4", file=sys.stderr)
         print("       RAPIDOCR_THREAD_NUM: 推理线程数", file=sys.stderr)
         sys.exit(1)
     

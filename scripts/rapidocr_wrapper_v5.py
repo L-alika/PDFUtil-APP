@@ -107,11 +107,21 @@ def process_images(inputs):
                         })
             
             pages.append(page_items)
-            print(f"[PROGRESS] 第 {idx + 1}页完成，识别 {len(page_items)} 个文本块，耗时 {elapse:.2f}s", file=sys.stderr, flush=True)
-            
+            # elapse 可能是列表（det/cls/rec 各段耗时），归一化为数字，
+            # 否则格式化抛错会走 except 再追加一页，导致后续页错位
+            if isinstance(elapse, (list, tuple)):
+                elapse_sec = float(sum(elapse)) if elapse else 0.0
+            elif isinstance(elapse, (int, float)):
+                elapse_sec = float(elapse)
+            else:
+                elapse_sec = 0.0
+            print(f"[PROGRESS] 第 {idx + 1}页完成，识别 {len(page_items)} 个文本块，耗时 {elapse_sec:.2f}s", file=sys.stderr, flush=True)
+
         except Exception as e:
             print(f"[ERROR] 处理 {img_path} 失败: {e}", file=sys.stderr)
-            pages.append([])
+            # 仅当本页尚未追加时补空页，避免重复追加造成页错位
+            if len(pages) == idx:
+                pages.append([])
     
     elapsed = time.time() - start_time
     print(f"[PROGRESS] OCR 识别完成，总耗时 {elapsed:.1f} 秒", file=sys.stderr, flush=True)

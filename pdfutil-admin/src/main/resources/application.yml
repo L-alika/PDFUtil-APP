@@ -22,6 +22,10 @@ pdfutil:
     imageForceDpi: 200
     # OCR引擎类型: rapid (推荐，高性能), paddle (旧版)
     ocrType: ${OCR_TYPE:rapid}
+    # OCR模型版本: v6 (默认，PP-OCRv6 medium), v5, v4(仅rapid引擎)
+    # rapid 引擎模型缺失时自动回退 v5 -> v4；paddle 引擎 v6 需 paddleocr>=3.7，
+    # 模型目录不完整时回退 v5（离线部署包 paddleocr 3.3.0 不支持 v6）
+    ocrModelVersion: ${OCR_MODEL_VERSION:v6}
     # RapidOCR/PaddleOCR脚本路径
     rapidOcrScriptPath: ${RAPIDOCR_SCRIPT:./scripts/rapidocr_wrapper.py}
     rapidOcrServiceScriptPath: ${RAPIDOCR_SERVICE_SCRIPT:./scripts/rapidocr_service.py}

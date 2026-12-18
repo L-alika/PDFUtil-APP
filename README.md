@@ -164,6 +164,13 @@
 
 1. **Java运行环境**（JDK 8或更高版本）
 2. **Python 3.7+**（用于OCR识别）
+
+> **OCR 模型版本**：默认使用百度飞桨 PP-OCRv6 medium（`application.yml` 的
+> `pdfutil.pdf.ocrModelVersion`，或环境变量 `OCR_MODEL_VERSION=v6|v5|v4`）。
+> 默认的 rapid 引擎（RapidOCR + ONNX，`models/rapidocr/`）模型缺失时自动回退
+> v5 → v4。paddle 引擎使用 PP-OCRv6 需 **paddleocr>=3.7**；离线部署包内的
+> paddleocr 3.3.0 不支持 v6，该环境下 paddle 引擎会回退 v5 模型，
+> rapid 引擎不受影响。
 3. **Ghostscript**（PDF处理依赖）
 
 ---

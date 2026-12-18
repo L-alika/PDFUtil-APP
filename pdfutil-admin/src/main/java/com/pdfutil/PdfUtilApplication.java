@@ -57,6 +57,9 @@ public class PdfUtilApplication {
         // OCR类型
         String ocrType = env.getProperty("pdfutil.pdf.ocrType", "rapid");
 
+        // OCR模型版本（默认 v6；rapid 引擎缺失时自动回退 v5/v4）
+        String ocrModelVersion = env.getProperty("pdfutil.pdf.ocrModelVersion", "v6");
+
         // RapidOCR配置
         String rapidOcrScriptPath = env.getProperty("pdfutil.pdf.rapidOcrScriptPath", "");
         String rapidOcrServiceScriptPath = env.getProperty("pdfutil.pdf.rapidOcrServiceScriptPath", "");
@@ -89,6 +92,7 @@ public class PdfUtilApplication {
         System.setProperty("rapidocr.script.path", rapidOcrScriptPath);
         System.setProperty("rapidocr.service.script.path", rapidOcrServiceScriptPath);
         System.setProperty("rapidocr.model.dir", rapidOcrModelDir);
+        System.setProperty("ocr.model.version", ocrModelVersion);
         System.setProperty("python.path", pythonPath);
         System.setProperty("ocrmypdf.path", ocrmypdfPath);
         System.setProperty("ocr.language", ocrmypdfLanguage);
@@ -130,6 +134,7 @@ public class PdfUtilApplication {
             ocrTypeDisplay = "本地OCR";
         }
         System.out.println("OCR类型       : " + ocrTypeDisplay);
+        System.out.println("OCR模型版本   : " + ocrModelVersion);
 
         if ("rapid".equals(ocrType)) {
             System.out.println("RapidOCR脚本 : " + (rapidOcrScriptPath.isEmpty() ? "未配置" : rapidOcrScriptPath));

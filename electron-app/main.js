@@ -409,6 +409,7 @@ function startJavaBackend() {
             `--pdfutil.pdf.pythonPath=${pythonPath}`,
             // OCR引擎配置（与application.yml保持一致）
             `-Dpdfutil.pdf.ocrType=${ocrType}`,
+            `-Dpdfutil.pdf.ocrModelVersion=${process.env.OCR_MODEL_VERSION || 'v6'}`,
             `-Docr.engine=${ocrType}`,
             `-DRAPIDOCR_SCRIPT=${ocrScriptPath}`,
             `-Dpdfutil.pdf.rapidOcrScriptPath=${ocrScriptPath}`,
@@ -499,6 +500,7 @@ function startJavaBackend() {
             'RAPIDOCR_SCRIPT': ocrScriptPath,
             'RAPIDOCR_SERVICE_SCRIPT': ocrServiceScriptPath,
             'RAPIDOCR_MODEL_DIR': path.join(modelsPath, 'rapidocr'),
+            'OCR_MODEL_VERSION': process.env.OCR_MODEL_VERSION || 'v6',
             'PYTHON_PATH': pythonPath,
             'PYTHONIOENCODING': 'utf-8',
             'JAVA_TOOL_OPTIONS': '-Dfile.encoding=UTF-8',
