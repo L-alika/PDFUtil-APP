@@ -13,6 +13,7 @@ import com.pdfutil.pdf.domain.DocPage;
 import com.pdfutil.pdf.domain.DocTask;
 import com.pdfutil.pdf.service.DocManagementService;
 import com.pdfutil.pdf.service.EsSearchService;
+import com.pdfutil.pdf.metadata.MetadataService;
 import org.apache.commons.io.IOUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -66,6 +67,9 @@ public class DocManagementController extends BaseController {
 
     @Autowired
     private EsSearchService esSearchService;
+
+    @Autowired(required = false)
+    private MetadataService metadataService;
 
     // ==========================================
     // 目录文件夹管理接口
@@ -168,6 +172,11 @@ public class DocManagementController extends BaseController {
             return AjaxResult.error("deptId 格式不合法");
         }
         List<DocInfo> list = docInfoDao.findList(keyword, archiveCode, status, deptId, folderId, pageNum, pageSize);
+        if (metadataService != null) {
+            java.util.Map<String, java.util.Map<String, String>> meta = metadataService.valuesByDocIds(
+                    list.stream().map(DocInfo::getId).collect(java.util.stream.Collectors.toList()));
+            for (DocInfo d : list) d.setMetadata(meta.get(d.getId()));
+        }
         int total = docInfoDao.count(keyword, archiveCode, status, deptId, folderId);
 
         Map<String, Object> data = new HashMap<>();
@@ -197,6 +206,11 @@ public class DocManagementController extends BaseController {
         }
         List<DocPage> pages = docPageDao.findByDocId(docId);
 
+        if (metadataService != null) {
+            java.util.Map<String, String> meta = metadataService.valuesByDocIds(
+                    java.util.Collections.singletonList(doc.getId())).get(doc.getId());
+            doc.setMetadata(meta);
+        }
         Map<String, Object> data = new HashMap<>();
         data.put("doc", doc);
         data.put("pages", pages);

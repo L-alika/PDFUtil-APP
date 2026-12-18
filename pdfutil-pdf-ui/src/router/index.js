@@ -50,6 +50,12 @@ const routes = [
         name: 'PreflightQc',
         component: () => import('@/views/pdf/Qc.vue'),
         meta: { title: '转换前质检' }
+      },
+      {
+        path: 'metadata',
+        name: 'MetadataTemplates',
+        component: () => import('@/views/pdf/Metadata.vue'),
+        meta: { title: '档案元数据模板' }
       }
     ]
   },
