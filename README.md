@@ -6,15 +6,24 @@
 
 ### 1.1 主要功能
 
-| 功能 | 说明 |
-|-----|------|
-| **图片转PDF** | 将扫描的图片转换为PDF文档 |
-| **双层PDF** | 转换后的PDF可以搜索、复制文字 |
-| **单层PDF** | 纯图片格式，无法搜索文字 |
-| **批量转换** | 一次性处理整个文件夹的文件 |
-| **自动整理** | 按档号规则自动创建文件夹结构 |
-| **PDF合并** | 将多个文件合并成一个PDF |
-| **档案著录** | 提供档案数据著录与关联功能 |
+| 功能 | 说明 | 说明书 |
+|-----|------|--------|
+| **图片/Office 转 PDF** | 扫描图片、Word/Excel/PPT 转 PDF；双层（可搜索复制）/单层/合并/拆分 | [文档预览](docs/document-preview.md) |
+| **OFD 输出** | 图片/PDF/Office 输出双层/单层 OFD，产物结构与页数校验，失败不留半成品 | [OFD 输出](docs/ofd-export.md) |
+| **OCR（PP-OCRv6）** | 默认 PP-OCRv6 medium，rapid 引擎模型缺失自动回退 v5→v4 | 见下文「OCR 模型版本」 |
+| **批量任务中心** | 大批量任务排队、暂停/取消、断点续跑、逐文件结果 | — |
+| **转换前质检** | DPI/空白/模糊等检测，转换前找出需重扫文件 | [转换前质检](docs/preflight-qc.md) |
+| **OCR 校对台** | 逐行校对 OCR 文本、低置信度标色，修正后重建双层 PDF 文本层 | [OCR 校对台](docs/ocr-proofreading.md) |
+| **档案元数据模板** | 模板字段、批量套用/著录、目录导入导出、档号拆分回填 | [元数据模板](docs/metadata-templates.md) |
+| **PDF 工具箱** | 批量压缩/加密解密/水印/页码/书签/页面操作，逐文件报告、不覆盖源文件 | [PDF 工具箱](docs/pdf-toolbox.md) |
+| **全文检索** | 本地 Lucene 索引（默认，桌面开箱可用），Elasticsearch 可选后端 | [全文检索](docs/fulltext-search.md) |
+| **文件夹监控** | 监控源目录，新文件稳定后自动转换归档，失败退避重试 | [文件夹监控](docs/folder-watch.md) |
+| **表格识别转 Excel** | 图片/PDF 表格 OCR 聚类成表，可编辑预览后导出 xlsx/CSV | [表格识别](docs/table-ocr.md) |
+| **授权（ECDSA 签名）** | 新版授权码非对称签名、客户端只配公钥验签，旧版码过渡双验 | [授权说明书](docs/license-guide.md) |
+| **自动整理/档案著录** | 按档号规则创建文件夹结构，档案数据著录与关联 | [元数据模板](docs/metadata-templates.md) |
+
+> 当前版本 **v1.2.0**（未打 tag 前以 `electron-app/package.json` 的 `version` 为准）。
+> 变更记录见 [CHANGELOG.md](CHANGELOG.md)，全部说明书索引见 [docs/README.md](docs/README.md)。
 
 ### 1.2 适用场景
 
@@ -22,6 +31,27 @@
 - 🏢 **企事业单位**：合同、票据等文件电子化
 - 📚 **图书馆/博物馆**：资料数字化保存
 - 👤 **个人用户**：批量整理扫描文件
+
+### 1.3 说明书索引（docs/）
+
+| 说明书 | 内容 |
+|--------|------|
+| [docs/README.md](docs/README.md) | 说明书总索引 |
+| [文档预览](docs/document-preview.md) | PDF/Office 预览路径与布局说明 |
+| [转换前质检](docs/preflight-qc.md) | 检测项、默认阈值与报告 |
+| [OCR 校对台](docs/ocr-proofreading.md) | 逐行校对、重建文本层、数据文件 |
+| [档案元数据模板](docs/metadata-templates.md) | 模板、批量著录、导入导出 |
+| [PDF 工具箱](docs/pdf-toolbox.md) | 压缩/加密/水印/页码/书签/页面操作参数 |
+| [全文检索](docs/fulltext-search.md) | Lucene 本地索引与 ES 可选后端 |
+| [文件夹监控](docs/folder-watch.md) | 监控规则、去重、处置与重试 |
+| [OFD 输出](docs/ofd-export.md) | 输入/模式矩阵、校验与失败行为 |
+| [表格识别转 Excel](docs/table-ocr.md) | 聚类算法、编辑预览与导出限制 |
+| [授权说明书](docs/license-guide.md) | ECDSA 签名原理、发码与公钥注入、旧码过渡 |
+| [依赖审查](docs/dependency-review.md) | 依赖版本、风险与升级优先级（维护者） |
+| [发布清单](docs/release-checklist.md) | 发版前版本同步、校验与实机验证项（维护者） |
+| [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |
+| [操作手册.md](操作手册.md) | 面向使用者的操作手册（内容为 v1.0 基线，新功能以 docs/ 为准） |
+
 
 ---
 
@@ -162,8 +192,8 @@
 
 ### 5.2 需要安装的软件
 
-1. **Java运行环境**（JDK 8或更高版本）
-2. **Python 3.7+**（用于OCR识别）
+1. **Java运行环境**（JDK 11，安装包会检测并补齐）
+2. **Python 3.10**（用于OCR识别，安装包会检测并补齐）
 
 > **OCR 模型版本**：默认使用百度飞桨 PP-OCRv6 medium（`application.yml` 的
 > `pdfutil.pdf.ocrModelVersion`，或环境变量 `OCR_MODEL_VERSION=v6|v5|v4`）。
@@ -281,5 +311,5 @@
 
 ---
 
-**软件版本**：v1.0  
-**文档更新**：2026-03-26
+**软件版本**：v1.2.0  
+**文档更新**：2026-12-18
