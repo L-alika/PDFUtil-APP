@@ -47,12 +47,9 @@ public final class CoalescingJsonPersister {
     /** 两次全量写盘的最小间隔。 */
     static final long MIN_INTERVAL_MS = 5_000L;
 
-    private static final ScheduledExecutorService SCHEDULER =
-            Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "json-persister");
-                t.setDaemon(true);
-                return t;
-            });
+    // 每实例独立调度线程：大 store（如 doc_pages.json）序列化耗时不能阻塞
+    // 其他 store 的落盘，否则其脏数据窗口会被拉长超过 MAX_DELAY_MS。
+    private final ScheduledExecutorService scheduler;
 
     private final Path file;
     private final Supplier<Object> snapshotSupplier;
@@ -66,6 +63,11 @@ public final class CoalescingJsonPersister {
     public CoalescingJsonPersister(Path file, Supplier<Object> snapshotSupplier) {
         this.file = file;
         this.snapshotSupplier = snapshotSupplier;
+        this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "json-persister-" + file.getFileName());
+            t.setDaemon(true);
+            return t;
+        });
     }
 
     /** 标记一次变更；不阻塞调用方写盘。 */
@@ -93,7 +95,7 @@ public final class CoalescingJsonPersister {
         if (scheduled != null) {
             scheduled.cancel(false);
         }
-        scheduled = SCHEDULER.schedule(() -> flush(false), delayMs, TimeUnit.MILLISECONDS);
+        scheduled = scheduler.schedule(() -> flush(false), delayMs, TimeUnit.MILLISECONDS);
     }
 
     private boolean flush(boolean force) {
