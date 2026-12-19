@@ -688,7 +688,9 @@ public class BatchTaskService {
         try {
             List<BatchTask> list = new ArrayList<>(tasks.values());
             list.sort(Comparator.comparingLong(BatchTask::getCreatedAt));
-            byte[] bytes = JSON.toJSONString(list, true).getBytes(StandardCharsets.UTF_8);
+            // 紧凑格式：任务含全部文件明细，pretty 格式在 10 万文件量级多写约 1/4 字节；
+            // 解析等价，旧 tasks.json 可直接读。
+            byte[] bytes = JSON.toJSONString(list, false).getBytes(StandardCharsets.UTF_8);
             Path tmp = tasksFilePath.resolveSibling(TASKS_FILE + ".tmp." + System.currentTimeMillis());
             Files.write(tmp, bytes);
             try {
