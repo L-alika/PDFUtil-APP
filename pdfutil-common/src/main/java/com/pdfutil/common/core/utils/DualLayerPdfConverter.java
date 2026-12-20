@@ -273,23 +273,14 @@ public class DualLayerPdfConverter {
         pb.redirectErrorStream(true);
 
         Process process = null;
-        BufferedReader br = null;
 
         try {
             process = pb.start();
 
-            br = new BufferedReader(
-                new InputStreamReader(process.getInputStream(), "UTF-8")
-            );
-
-            String line;
-            StringBuilder output = new StringBuilder();
-            while ((line = br.readLine()) != null) {
-                output.append(line).append("\n");
-                log.debug("[IMG2PDF-SINGLE-LOG] {}", line);
-            }
-
-            int exitCode = waitForProcess(process, 60, "图片转单层PDF");
+            ProcessManager.ProcessResult result =
+                    ProcessManager.awaitCapture(process, 60, "图片转单层PDF", true);
+            String output = result.getStdout();
+            int exitCode = result.getExitCode();
 
             if (exitCode != 0) {
                 throw new IOException("图片转单层PDF失败，exitCode=" + exitCode +
@@ -299,13 +290,6 @@ public class DualLayerPdfConverter {
             log.info("图片转单层PDF成功: {}", pdfPath);
 
         } finally {
-            if (br != null) {
-                try {
-                    br.close();
-                } catch (IOException e) {
-                    log.warn("关闭BufferedReader失败", e);
-                }
-            }
             if (process != null && process.isAlive()) {
                 process.destroyForcibly();
             }
@@ -974,24 +958,14 @@ public class DualLayerPdfConverter {
         }
 
         Process process = null;
-        BufferedReader br = null;
 
         try {
             process = pb.start();
 
-            // 读取输出
-            br = new BufferedReader(
-                new InputStreamReader(process.getInputStream(), "UTF-8")
-            );
-
-            String line;
-            StringBuilder output = new StringBuilder();
-            while ((line = br.readLine()) != null) {
-                output.append(line).append("\n");
-                log.debug("[OCR-LOG] {}", line);
-            }
-
-            int exitCode = waitForProcess(process, 300, "执行OCR命令");
+            ProcessManager.ProcessResult result =
+                    ProcessManager.awaitCapture(process, 300, "执行OCR命令", true);
+            String output = result.getStdout();
+            int exitCode = result.getExitCode();
 
             if (exitCode != 0) {
                 throw new IOException("命令执行失败，exitCode=" + exitCode +
@@ -999,14 +973,6 @@ public class DualLayerPdfConverter {
                     ", output=" + output);
             }
         } finally {
-            // 确保资源被正确关闭
-            if (br != null) {
-                try {
-                    br.close();
-                } catch (IOException e) {
-                    log.warn("关闭BufferedReader失败", e);
-                }
-            }
             if (process != null && process.isAlive()) {
                 process.destroyForcibly();
             }
@@ -1054,66 +1020,24 @@ public class DualLayerPdfConverter {
         }
 
         Process process = null;
-        BufferedReader stdoutReader = null;
-        BufferedReader stderrReader = null;
 
         try {
             process = pb.start();
 
-            // 分别读取stdout和stderr
-            stdoutReader = new BufferedReader(
-                new InputStreamReader(process.getInputStream(), "UTF-8")
-            );
-
-            if (!mergeErrorStream) {
-                stderrReader = new BufferedReader(
-                    new InputStreamReader(process.getErrorStream(), "UTF-8")
-                );
-            }
-
-            String line;
-            StringBuilder output = new StringBuilder();
-            StringBuilder errorOutput = new StringBuilder();
-
-            // 读取stdout
-            while ((line = stdoutReader.readLine()) != null) {
-                output.append(line).append("\n");
-                log.debug("[OCR-STDOUT] {}", line);
-            }
-
-            // 读取stderr（如果不合并）
-            if (stderrReader != null) {
-                while ((line = stderrReader.readLine()) != null) {
-                    errorOutput.append(line).append("\n");
-                    log.debug("[OCR-STDERR] {}", line);
-                }
-            }
-
-            int exitCode = waitForProcess(process, timeoutSeconds, "执行命令并返回输出");
+            ProcessManager.ProcessResult result = ProcessManager.awaitCapture(
+                    process, timeoutSeconds, "执行命令并返回输出", mergeErrorStream);
+            String output = result.getStdout();
+            int exitCode = result.getExitCode();
 
             if (exitCode != 0) {
                 throw new IOException("命令执行失败，exitCode=" + exitCode +
                     ", command=" + String.join(" ", command) +
-                    ", output=" + output);
+                    ", output=" + output +
+                    (result.getStderr().isEmpty() ? "" : ", stderr=" + result.getStderr()));
             }
 
-            return output.toString();
+            return output;
         } finally {
-            // 确保资源被正确关闭
-            if (stdoutReader != null) {
-                try {
-                    stdoutReader.close();
-                } catch (IOException e) {
-                    log.warn("关闭stdoutReader失败", e);
-                }
-            }
-            if (stderrReader != null) {
-                try {
-                    stderrReader.close();
-                } catch (IOException e) {
-                    log.warn("关闭stderrReader失败", e);
-                }
-            }
             if (process != null && process.isAlive()) {
                 process.destroyForcibly();
             }
@@ -1180,8 +1104,10 @@ public class DualLayerPdfConverter {
                     Process checkProcess = null;
                     try {
                         checkProcess = checkPb.start();
-                        int exitCode = waitForProcess(checkProcess, 10, "检查pdf2image安装");
-                        String output = readStream(checkProcess.getInputStream());
+                        ProcessManager.ProcessResult checkResult = ProcessManager.awaitCapture(
+                                checkProcess, 10, "检查pdf2image安装", true);
+                        int exitCode = checkResult.getExitCode();
+                        String output = checkResult.getStdout();
 
                         available = (exitCode == 0 && output.contains("OK"));
                         pdf2imageAvailable = available;
@@ -1265,15 +1191,13 @@ public class DualLayerPdfConverter {
 
         Process process = pb.start();
 
-        // 读取输出的图片路径
-        java.io.BufferedReader reader = new java.io.BufferedReader(
-            new java.io.InputStreamReader(process.getInputStream(), "UTF-8")
-        );
+        ProcessManager.ProcessResult result =
+                ProcessManager.awaitCapture(process, 120, "PDF转图片", true);
+        int exitCode = result.getExitCode();
 
         List<String> imageList = new ArrayList<>();
         StringBuilder processOutput = new StringBuilder();
-        String line;
-        while ((line = reader.readLine()) != null) {
+        for (String line : result.getStdout().split("\n")) {
             String trimmed = line.trim();
             if (!trimmed.isEmpty()) {
                 processOutput.append(trimmed).append('\n');
@@ -1286,8 +1210,6 @@ public class DualLayerPdfConverter {
                 }
             }
         }
-
-        int exitCode = waitForProcess(process, 120, "PDF转图片");
 
         if (exitCode != 0) {
             throw new IOException("PDF转图片失败: " + processOutput);
@@ -1393,20 +1315,13 @@ public class DualLayerPdfConverter {
             pb.redirectErrorStream(true);
 
             Process process = pb.start();
-            StringBuilder output = new StringBuilder();
-
-            try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(process.getInputStream(), "UTF-8"))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    output.append(line).append("\n");
-                }
-            }
-
-            int exitCode = waitForProcess(process, 10, "检测PDF原始DPI");
+            ProcessManager.ProcessResult capture =
+                    ProcessManager.awaitCapture(process, 10, "检测PDF原始DPI", true);
+            String output = capture.getStdout();
+            int exitCode = capture.getExitCode();
 
             if (exitCode == 0) {
-                String result = output.toString().trim();
+                String result = output.trim();
                 if (!result.isEmpty() && !result.equals("0")) {
                     try {
                         int detectedDpi = Integer.parseInt(result);
@@ -1427,25 +1342,6 @@ public class DualLayerPdfConverter {
         }
 
         return 0;  // 无法检测
-    }
-
-    /**
-     * 读取输入流内容
-     */
-    private static String readStream(java.io.InputStream inputStream) throws IOException {
-        if (inputStream == null) {
-            return "";
-        }
-
-        StringBuilder response = new StringBuilder();
-        try (java.io.BufferedReader reader = new java.io.BufferedReader(
-                new java.io.InputStreamReader(inputStream, java.nio.charset.StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                response.append(line);
-            }
-        }
-        return response.toString();
     }
 
     /**
@@ -1590,22 +1486,13 @@ public class DualLayerPdfConverter {
             pb.redirectErrorStream(true);
 
             Process process = pb.start();
-            StringBuilder output = new StringBuilder();
-            StringBuilder errorOutput = new StringBuilder();
-
-            try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(process.getInputStream(), "UTF-8"))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    output.append(line).append("\n");
-                    log.debug("PIL DPI检测输出: {}", line);
-                }
-            }
-
-            int exitCode = waitForProcess(process, 10, "检测图片DPI");
+            ProcessManager.ProcessResult capture =
+                    ProcessManager.awaitCapture(process, 10, "检测图片DPI", true);
+            String output = capture.getStdout();
+            int exitCode = capture.getExitCode();
 
             if (exitCode == 0) {
-                String result = output.toString().trim();
+                String result = output.trim();
                 if (!result.isEmpty() && !result.equals("0")) {
                     try {
                         float dpi = Float.parseFloat(result);
@@ -1880,23 +1767,14 @@ public class DualLayerPdfConverter {
         pb.redirectErrorStream(true);
 
         Process process = null;
-        BufferedReader br = null;
 
         try {
             process = pb.start();
 
-            br = new BufferedReader(
-                new InputStreamReader(process.getInputStream(), "UTF-8")
-            );
-
-            String line;
-            StringBuilder output = new StringBuilder();
-            while ((line = br.readLine()) != null) {
-                output.append(line).append("\n");
-                log.debug("[IMG2PDF-LOG] {}", line);
-            }
-
-            int exitCode = waitForProcess(process, 60, "图片转PDF");
+            ProcessManager.ProcessResult result =
+                    ProcessManager.awaitCapture(process, 60, "图片转PDF", true);
+            String output = result.getStdout();
+            int exitCode = result.getExitCode();
 
             if (exitCode != 0) {
                 throw new IOException("图片转PDF失败，exitCode=" + exitCode +
@@ -1906,13 +1784,6 @@ public class DualLayerPdfConverter {
             log.info("图片转PDF成功: {}", pdfPath);
 
         } finally {
-            if (br != null) {
-                try {
-                    br.close();
-                } catch (IOException e) {
-                    log.warn("关闭BufferedReader失败", e);
-                }
-            }
             if (process != null && process.isAlive()) {
                 process.destroyForcibly();
             }
@@ -1971,34 +1842,4 @@ public class DualLayerPdfConverter {
         }
     }
 
-    /**
-     * 等待进程结束（带超时保护）
-     *
-     * @param process 进程对象
-     * @param timeoutSeconds 超时时间（秒）
-     * @param operation 操作描述（用于日志）
-     * @return 进程退出码
-     * @throws IOException 超时或进程异常时抛出
-     */
-    private static int waitForProcess(Process process, int timeoutSeconds, String operation) throws IOException, InterruptedException {
-        if (process == null) {
-            throw new IllegalArgumentException("进程对象不能为空");
-        }
-
-        boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
-        if (!finished) {
-            // 超时，强制终止进程
-            log.warn("进程超时（{}秒），强制终止: {}", timeoutSeconds, operation);
-            process.destroyForcibly();
-            // 等待进程完全终止
-            try {
-                process.waitFor(2, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            throw new IOException("进程执行超时（超过" + timeoutSeconds + "秒）: " + operation);
-        }
-
-        return process.exitValue();
-    }
 }

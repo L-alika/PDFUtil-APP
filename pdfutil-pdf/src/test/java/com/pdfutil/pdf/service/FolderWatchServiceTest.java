@@ -294,6 +294,16 @@ class FolderWatchServiceTest {
     }
 
     @Test
+    void createRuleMaxRetriesZeroMeansNoRetry() throws Exception {
+        WatchRule input = newRuleInput();
+        input.setMaxRetries(0);
+        assertEquals(0, createRule(input).getMaxRetries());
+        WatchRule negative = newRuleInput();
+        negative.setMaxRetries(-1);
+        assertEquals(3, createRule(negative).getMaxRetries());
+    }
+
+    @Test
     void createRuleRejectsOutputEqualToSource() {
         WatchRule input = newRuleInput();
         input.setOutputDir(sourceDir.toString());

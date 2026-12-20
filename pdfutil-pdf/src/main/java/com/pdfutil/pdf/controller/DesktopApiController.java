@@ -16,6 +16,7 @@ import com.pdfutil.pdf.service.BatchTaskService;
 import com.pdfutil.pdf.service.FileStatsService;
 import com.pdfutil.pdf.service.IPdfConvertRecordService;
 import com.pdfutil.pdf.service.PdfConvertSimpleService;
+import com.pdfutil.pdf.utils.ArchiveNumbers;
 import com.pdfutil.pdf.utils.PdfOutputPathBuilder;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.apache.pdfbox.pdmodel.PDDocument;
@@ -77,13 +78,6 @@ public class DesktopApiController extends BaseController {
     private static final int ARCHIVE_OCR_CACHE_MAX_SIZE = 32;
     private static final int ARCHIVE_OCR_PADDING = 4; // 增加 4 像素边距确保文字完整性
 
-    /** 档号末尾序号（带分隔符）：如 WS·2025*D10·A01-0002 中的 0002 */
-    private static final java.util.regex.Pattern ARCHIVE_SEQ_WITH_SEPARATOR =
-            java.util.regex.Pattern.compile("[-*·_](\\d+)$");
-
-    /** 档号末尾序号（不带分隔符的容错匹配）：如 档号1 中的 1 */
-    private static final java.util.regex.Pattern ARCHIVE_SEQ_AT_END =
-            java.util.regex.Pattern.compile("(\\d+)$");
     /** 任务取消标志：key为任务ID（使用输入目录路径），value为是否取消 */
     private static final ConcurrentHashMap<String, Boolean> taskCancelFlags = new ConcurrentHashMap<>();
 
@@ -1426,30 +1420,8 @@ public class DesktopApiController extends BaseController {
      * @return 长度为2的数组 [前缀, 序号原始数字串]；不是档号格式返回null
      */
     private String[] extractArchivePrefixAndSequence(String fileName) {
-        if (fileName == null || fileName.isEmpty()) {
-            return null;
-        }
-
-        // 去掉文件扩展名
-        String name = fileName;
-        int dotIndex = fileName.lastIndexOf('.');
-        if (dotIndex > 0) {
-            name = fileName.substring(0, dotIndex);
-        }
-
-        // 模式1：带有分隔符的最后数字（如 WS·2025*D10·A01-0002）
-        java.util.regex.Matcher matcher = ARCHIVE_SEQ_WITH_SEPARATOR.matcher(name);
-        if (matcher.find()) {
-            return new String[]{name.substring(0, matcher.start(1)), matcher.group(1)};
-        }
-
-        // 模式2：字符串末尾的连续数字（容错处理，例如"档号1"）
-        matcher = ARCHIVE_SEQ_AT_END.matcher(name);
-        if (matcher.find()) {
-            return new String[]{name.substring(0, matcher.start(1)), matcher.group(1)};
-        }
-
-        return null;
+        // 提取口径集中在 ArchiveNumbers，与路径分段/文件名判定同一定义处
+        return ArchiveNumbers.prefixAndSequence(fileName);
     }
 
     /**

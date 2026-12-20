@@ -119,9 +119,11 @@
             if (window.electronAPI) {
                 try {
                     const saved = await window.electronAPI.getSavedCredentials();
-                    if (saved && saved.username && saved.password) {
+                    if (saved && saved.username) {
                         document.getElementById('username').value = saved.username;
-                        document.getElementById('password').value = saved.password;
+                        if (saved.password) {
+                            document.getElementById('password').value = saved.password;
+                        }
                         document.getElementById('rememberMe').checked = true;
                     }
                 } catch (err) {

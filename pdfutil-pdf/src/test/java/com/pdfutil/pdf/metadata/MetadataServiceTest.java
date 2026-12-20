@@ -137,6 +137,10 @@ class MetadataServiceTest {
         assertNull(MetadataService.checkValue(number, "-3.5"));
         assertNull(MetadataService.checkValue(number, "1e3"));
         assertNotNull(MetadataService.checkValue(number, "12a"));
+        // parseDouble 接受的非有限字面量必须拒绝
+        assertNotNull(MetadataService.checkValue(number, "NaN"));
+        assertNotNull(MetadataService.checkValue(number, "Infinity"));
+        assertNotNull(MetadataService.checkValue(number, "-Infinity"));
         assertNotNull(MetadataService.checkValue(number, "一二"));
 
         FieldDef enumField = new FieldDef("retention", "保管期限", "ENUM", true, "定期30年",

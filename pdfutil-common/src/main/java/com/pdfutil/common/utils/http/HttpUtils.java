@@ -10,13 +10,8 @@ import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLConnection;
 import java.nio.charset.StandardCharsets;
-import java.security.cert.X509Certificate;
-import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLSession;
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.X509TrustManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import com.pdfutil.common.constant.Constants;
@@ -221,8 +216,10 @@ public class HttpUtils
         try
         {
             log.info("sendSSLPost - {}", urlNameString);
-            SSLContext sc = SSLContext.getInstance("SSL");
-            sc.init(null, new TrustManager[] { new TrustAnyTrustManager() }, new java.security.SecureRandom());
+            // 使用 JVM 默认信任管理器与主机名校验：自签证书需导入信任库
+            // （-Djavax.net.ssl.trustStore），不再全信任任意证书防中间人。
+            SSLContext sc = SSLContext.getInstance("TLS");
+            sc.init(null, null, new java.security.SecureRandom());
             URL console = new URL(urlNameString);
             conn = (HttpsURLConnection) console.openConnection();
             conn.setConnectTimeout(10000);
@@ -236,7 +233,6 @@ public class HttpUtils
             conn.setDoInput(true);
 
             conn.setSSLSocketFactory(sc.getSocketFactory());
-            conn.setHostnameVerifier(new TrustAnyHostnameVerifier());
             conn.connect();
             InputStream is = conn.getInputStream();
             br = new BufferedReader(new InputStreamReader(is));
@@ -281,31 +277,4 @@ public class HttpUtils
         return result.toString();
     }
 
-    private static class TrustAnyTrustManager implements X509TrustManager
-    {
-        @Override
-        public void checkClientTrusted(X509Certificate[] chain, String authType)
-        {
-        }
-
-        @Override
-        public void checkServerTrusted(X509Certificate[] chain, String authType)
-        {
-        }
-
-        @Override
-        public X509Certificate[] getAcceptedIssuers()
-        {
-            return new X509Certificate[] {};
-        }
-    }
-
-    private static class TrustAnyHostnameVerifier implements HostnameVerifier
-    {
-        @Override
-        public boolean verify(String hostname, SSLSession session)
-        {
-            return true;
-        }
-    }
 }

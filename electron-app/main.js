@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, dialog, shell, ipcMain } = require('electron');
+const { app, BrowserWindow, Menu, dialog, shell, ipcMain, safeStorage } = require('electron');
 const { spawn, exec } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -146,13 +146,26 @@ function getCredentialsPath() {
     return path.join(configDir, 'credentials.json');
 }
 
-// 加载保存的凭证
+// 加载保存的凭证。密码以 safeStorage（系统密钥链）加密后 base64 落盘；
+// 旧版明文文件读到后立即重写为加密形式迁移，不再保留明文。
 function loadSavedCredentials() {
     try {
         const credPath = getCredentialsPath();
         if (fs.existsSync(credPath)) {
-            const content = fs.readFileSync(credPath, 'utf8');
-            return JSON.parse(content);
+            const saved = JSON.parse(fs.readFileSync(credPath, 'utf8'));
+            if (saved.passwordEncrypted) {
+                if (safeStorage.isEncryptionAvailable()) {
+                    saved.password = safeStorage.decryptString(
+                        Buffer.from(saved.passwordEncrypted, 'base64'));
+                }
+                delete saved.passwordEncrypted;
+                return saved;
+            }
+            if (saved.password) {
+                // 旧明文格式：迁移为加密存储（不可用时只留用户名）
+                saveCredentials(saved);
+            }
+            return saved;
         }
     } catch (e) {
         log(`加载凭证失败: ${e.message}`);
@@ -160,14 +173,19 @@ function loadSavedCredentials() {
     return null;
 }
 
-// 保存凭证
+// 保存凭证：密码只加密落盘；safeStorage 不可用时只记用户名，不写明文密码。
 function saveCredentials(credentials) {
     try {
         if (!fs.existsSync(configDir)) {
             fs.mkdirSync(configDir, { recursive: true });
         }
+        const toSave = { username: credentials.username };
+        if (credentials.password && safeStorage.isEncryptionAvailable()) {
+            toSave.passwordEncrypted = safeStorage
+                .encryptString(credentials.password).toString('base64');
+        }
         const credPath = getCredentialsPath();
-        fs.writeFileSync(credPath, JSON.stringify(credentials, null, 2), 'utf8');
+        fs.writeFileSync(credPath, JSON.stringify(toSave, null, 2), 'utf8');
         return true;
     } catch (e) {
         log(`保存凭证失败: ${e.message}`);
