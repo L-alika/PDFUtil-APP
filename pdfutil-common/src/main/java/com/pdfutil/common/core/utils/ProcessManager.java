@@ -407,6 +407,77 @@ public class ProcessManager {
     }
 
     /**
+     * 等待已启动的进程结束并捕获输出：后台线程并发排空 stdout/stderr，
+     * 主线程带超时等待。替代「同步 readLine 读到 EOF 再 waitFor(超时)」写法——
+     * 后者在子进程挂死不关流时 EOF 永不到来，超时形同虚设，且 stderr 未排空
+     * 时子进程还会因管道写满而阻塞。
+     *
+     * @param process 已启动的进程（输出流尚未被读取）
+     * @param timeoutSeconds 超时秒数，超时强杀并抛 IOException
+     * @param operation 操作描述（用于超时信息）
+     * @param errorStreamMerged 启动时是否已 redirectErrorStream(true)；
+     *                          为 true 时 stderr 已并入 stdout，不再单独排空
+     * @return 退出码与捕获的 stdout/stderr（stderr 未合并时单独返回）
+     */
+    public static ProcessResult awaitCapture(Process process, long timeoutSeconds,
+                                             String operation, boolean errorStreamMerged)
+            throws IOException, InterruptedException {
+        if (process == null) {
+            throw new IllegalArgumentException("进程对象不能为空");
+        }
+        long startTime = System.currentTimeMillis();
+        StringBuffer stdoutBuilder = new StringBuffer();
+        StringBuffer stderrBuilder = new StringBuffer();
+        Thread stdoutThread = drainThread(process.getInputStream(), stdoutBuilder,
+                "ProcessCaptureStdout");
+        Thread stderrThread = errorStreamMerged ? null
+                : drainThread(process.getErrorStream(), stderrBuilder, "ProcessCaptureStderr");
+        stdoutThread.start();
+        if (stderrThread != null) {
+            stderrThread.start();
+        }
+        try {
+            boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            if (!finished) {
+                log.warn("进程超时（{}秒），强制终止: {}", timeoutSeconds, operation);
+                process.destroyForcibly();
+                try {
+                    process.waitFor(2, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                joinThread(stdoutThread, 1000);
+                joinThread(stderrThread, 1000);
+                throw new IOException("进程执行超时（超过" + timeoutSeconds + "秒）: " + operation
+                        + (stdoutBuilder.length() > 0 ? ", output=" + stdoutBuilder : ""));
+            }
+        } catch (InterruptedException e) {
+            process.destroyForcibly();
+            throw e;
+        }
+        joinThread(stdoutThread, 5000);
+        joinThread(stderrThread, 5000);
+        return new ProcessResult(process.exitValue(), stdoutBuilder.toString(),
+                stderrBuilder.toString(), System.currentTimeMillis() - startTime);
+    }
+
+    private static Thread drainThread(InputStream stream, StringBuffer sink, String name) {
+        Thread thread = new Thread(() -> {
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    sink.append(line).append("\n");
+                }
+            } catch (IOException e) {
+                log.trace("读取进程输出结束: {}", e.getMessage());
+            }
+        }, name);
+        thread.setDaemon(true);
+        return thread;
+    }
+
+    /**
      * 安全地等待线程结束
      */
     private static void joinThread(Thread thread, long timeoutMs) {

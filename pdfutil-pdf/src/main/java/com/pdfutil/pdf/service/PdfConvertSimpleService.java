@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pdfutil.common.utils.StringUtils;
 import com.pdfutil.pdf.domain.PdfConvertRecord;
+import com.pdfutil.pdf.utils.ArchiveNumbers;
 import com.pdfutil.pdf.utils.PdfOutputPathBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -232,7 +233,7 @@ public class PdfConvertSimpleService {
             }
 
             // 检查文件名是否包含档号格式（包含连字符且有多部分）
-            if (fileNameWithoutExt.contains("-") && fileNameWithoutExt.split("-").length >= 2) {
+            if (ArchiveNumbers.looksLikeArchiveFileName(fileNameWithoutExt)) {
                 // 从文件名提取档号（统一转换为大写）
                 archiveNumber = fileNameWithoutExt.toUpperCase().replace("_", "-");
                 log.info("从文件名提取档号: {}", archiveNumber);
@@ -304,7 +305,7 @@ public class PdfConvertSimpleService {
             }
 
             // 检查文件名是否包含档号格式（包含连字符且有多部分）
-            if (fileNameWithoutExt.contains("-") && fileNameWithoutExt.split("-").length >= 2) {
+            if (ArchiveNumbers.looksLikeArchiveFileName(fileNameWithoutExt)) {
                 // 从文件名提取档号（统一转换为大写）
                 archiveNumber = fileNameWithoutExt.toUpperCase().replace("_", "-");
                 log.info("从文件名提取档号: {}", archiveNumber);

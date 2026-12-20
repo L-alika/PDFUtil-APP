@@ -403,7 +403,7 @@ public class FolderWatchService {
         rule.setEnabled(input.isEnabled());
         rule.setScanIntervalSec(clamp(input.getScanIntervalSec(), 5, 3600, 30));
         rule.setStableScans(clamp(input.getStableScans(), 1, 10, 2));
-        rule.setMaxRetries(clamp(input.getMaxRetries(), 0, 10, 3));
+        rule.setMaxRetries(clampAllowZero(input.getMaxRetries(), 0, 10, 3));
         String disposition = StringUtils.isEmpty(input.getDisposition())
                 ? "KEEP" : input.getDisposition().trim().toUpperCase(Locale.ROOT);
         if (!Arrays.asList("KEEP", "MOVE", "DELETE").contains(disposition)) {
@@ -1132,6 +1132,15 @@ public class FolderWatchService {
 
     private int clamp(int value, int min, int max, int fallback) {
         if (value <= 0) {
+            return fallback;
+        }
+        return Math.max(min, Math.min(max, value));
+    }
+
+    /** maxRetries 专用：0 是合法显式值（不重试；模型默认 3，缺省不会传 0），
+     *  负数才回退默认。此前 0 被 clamp 回退成 3，用户填 0 关不掉重试。 */
+    private int clampAllowZero(int value, int min, int max, int fallback) {
+        if (value < 0) {
             return fallback;
         }
         return Math.max(min, Math.min(max, value));

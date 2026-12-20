@@ -365,8 +365,10 @@ public class DualLayerOfdConverter {
         checkPb.redirectErrorStream(true);
         try {
             Process checkProcess = checkPb.start();
-            int exitCode = waitForProcess(checkProcess, 10, "检查pdf2image安装");
-            String output = readStream(checkProcess.getInputStream());
+            ProcessManager.ProcessResult checkResult = ProcessManager.awaitCapture(
+                    checkProcess, 10, "检查pdf2image安装", true);
+            int exitCode = checkResult.getExitCode();
+            String output = checkResult.getStdout();
             if (exitCode != 0 || !output.contains("OK")) {
                 throw new IOException("pdf2image 未安装。请运行: pip install pdf2image");
             }
@@ -393,23 +395,12 @@ public class DualLayerOfdConverter {
         Process process = null;
         try {
             process = pb.start();
-            // 后台线程读输出，主线程带超时等待，避免进程挂死时读流无限阻塞
-            final StringBuilder outputBuf = new StringBuilder();
-            final Process running = process;
-            Thread reader = new Thread(() -> {
-                try {
-                    outputBuf.append(readStream(running.getInputStream()));
-                } catch (IOException ignored) {
-                    // 进程被强制终止时读流异常，忽略
-                }
-            }, "ofd-pdf2image-reader");
-            reader.setDaemon(true);
-            reader.start();
             // 超时随页数放大，避免大文档被固定 120 秒误杀
             int timeoutSec = (int) Math.min(3600, 120L + Math.max(0, expectedPages) * 2L);
-            int exitCode = waitForProcess(process, timeoutSec, "PDF转图片");
-            reader.join(5000);
-            String output = outputBuf.toString();
+            ProcessManager.ProcessResult result =
+                    ProcessManager.awaitCapture(process, timeoutSec, "PDF转图片", true);
+            int exitCode = result.getExitCode();
+            String output = result.getStdout();
             if (exitCode != 0) {
                 log.error("PDF转图片失败，退出码: {}, 输出: {}", exitCode, output);
                 throw new RuntimeException("PDF转图片失败（PDF 可能已加密或损坏），退出码: "
@@ -736,7 +727,8 @@ public class DualLayerOfdConverter {
                 ProcessBuilder pb = new ProcessBuilder(cmd, "--version");
                 pb.redirectErrorStream(true);
                 Process process = pb.start();
-                int exitCode = waitForProcess(process, 5, "检查Python版本");
+                int exitCode = ProcessManager.awaitCapture(process, 5, "检查Python版本", true)
+                        .getExitCode();
                 if (exitCode == 0) {
                     log.info("找到 Python: {}", cmd);
                     return cmd;
@@ -748,21 +740,6 @@ public class DualLayerOfdConverter {
 
         throw new IOException("未找到 Python。请设置 PYTHON_PATH 环境变量或 python.path 系统属性");
     }
-
-    /**
-     * 读取进程输出流
-     */
-    private static String readStream(java.io.InputStream stream) throws IOException {
-        BufferedReader br = new BufferedReader(new InputStreamReader(stream, "UTF-8"));
-        StringBuilder output = new StringBuilder();
-        String line;
-        while ((line = br.readLine()) != null) {
-            output.append(line).append("\n");
-        }
-        return output.toString();
-    }
-
-
 
     /**
      * 并发OCR识别多张图片，利用 max-concurrent 配置
@@ -1402,34 +1379,4 @@ public class DualLayerOfdConverter {
         }
     }
 
-    /**
-     * 等待进程结束（带超时保护）
-     *
-     * @param process 进程对象
-     * @param timeoutSeconds 超时时间（秒）
-     * @param operation 操作描述（用于日志）
-     * @return 进程退出码
-     * @throws IOException 超时或进程异常时抛出
-     */
-    private static int waitForProcess(Process process, int timeoutSeconds, String operation) throws IOException, InterruptedException {
-        if (process == null) {
-            throw new IllegalArgumentException("进程对象不能为空");
-        }
-
-        boolean finished = process.waitFor(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS);
-        if (!finished) {
-            // 超时，强制终止进程
-            log.warn("进程超时（{}秒），强制终止: {}", timeoutSeconds, operation);
-            process.destroyForcibly();
-            // 等待进程完全终止
-            try {
-                process.waitFor(2, java.util.concurrent.TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            throw new IOException("进程执行超时（超过" + timeoutSeconds + "秒）: " + operation);
-        }
-
-        return process.exitValue();
-    }
 }

@@ -567,19 +567,17 @@ public class RemoteOcrPdfConverter {
         pb.redirectErrorStream(true);
 
         Process process = null;
-        BufferedReader reader = null;
 
         try {
             process = pb.start();
 
-            reader = new BufferedReader(
-                new InputStreamReader(process.getInputStream(), "UTF-8")
-            );
+            ProcessManager.ProcessResult result = ProcessManager.awaitCapture(
+                    process, 120, "PDF转图片（多线程）", true);
+            int exitCode = result.getExitCode();
 
             List<String> imageList = new ArrayList<>();
             StringBuilder processOutput = new StringBuilder();
-            String line;
-            while ((line = reader.readLine()) != null) {
+            for (String line : result.getStdout().split("\n")) {
                 String trimmed = line.trim();
                 if (!trimmed.isEmpty()) {
                     processOutput.append(trimmed).append('\n');
@@ -592,8 +590,6 @@ public class RemoteOcrPdfConverter {
                     }
                 }
             }
-
-            int exitCode = waitForProcess(process, 120, "PDF转图片（多线程）");
 
             if (exitCode != 0) {
                 throw new IOException("PDF转图片失败: " + processOutput);
@@ -618,13 +614,6 @@ public class RemoteOcrPdfConverter {
             return imageList;
 
         } finally {
-            if (reader != null) {
-                try {
-                    reader.close();
-                } catch (IOException e) {
-                    log.warn("关闭BufferedReader失败", e);
-                }
-            }
             if (process != null && process.isAlive()) {
                 process.destroyForcibly();
             }
@@ -656,23 +645,14 @@ public class RemoteOcrPdfConverter {
         pb.redirectErrorStream(true);
 
         Process process = null;
-        BufferedReader br = null;
 
         try {
             process = pb.start();
 
-            br = new BufferedReader(
-                new InputStreamReader(process.getInputStream(), "UTF-8")
-            );
-
-            String line;
-            StringBuilder output = new StringBuilder();
-            while ((line = br.readLine()) != null) {
-                output.append(line).append("\n");
-                log.debug("[CMD-LOG] {}", line);
-            }
-
-            int exitCode = waitForProcess(process, 120, "执行命令");
+            ProcessManager.ProcessResult result =
+                    ProcessManager.awaitCapture(process, 120, "执行命令", true);
+            String output = result.getStdout();
+            int exitCode = result.getExitCode();
 
             if (exitCode != 0) {
                 throw new IOException("命令执行失败，exitCode=" + exitCode +
@@ -680,49 +660,10 @@ public class RemoteOcrPdfConverter {
                     ", output=" + output);
             }
         } finally {
-            // 确保资源被正确关闭
-            if (br != null) {
-                try {
-                    br.close();
-                } catch (IOException e) {
-                    log.warn("关闭BufferedReader失败", e);
-                }
-            }
             if (process != null && process.isAlive()) {
                 process.destroyForcibly();
             }
         }
-    }
-
-    /**
-     * 等待进程结束（带超时保护）
-     *
-     * @param process 进程对象
-     * @param timeoutSeconds 超时时间（秒）
-     * @param operation 操作描述（用于日志）
-     * @return 进程退出码
-     * @throws IOException 超时或进程异常时抛出
-     */
-    private static int waitForProcess(Process process, int timeoutSeconds, String operation) throws IOException, InterruptedException {
-        if (process == null) {
-            throw new IllegalArgumentException("进程对象不能为空");
-        }
-
-        boolean finished = process.waitFor(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS);
-        if (!finished) {
-            // 超时，强制终止进程
-            log.warn("进程超时（{}秒），强制终止: {}", timeoutSeconds, operation);
-            process.destroyForcibly();
-            // 等待进程完全终止
-            try {
-                process.waitFor(2, java.util.concurrent.TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            throw new IOException("进程执行超时（超过" + timeoutSeconds + "秒）: " + operation);
-        }
-
-        return process.exitValue();
     }
 
     /**

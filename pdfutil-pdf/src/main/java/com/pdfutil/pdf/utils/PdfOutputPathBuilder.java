@@ -641,38 +641,8 @@ public class PdfOutputPathBuilder {
      * @return 档号各部分列表
      */
     public static List<String> getArchiveParts(String archiveNumber) {
-        List<String> parts = new ArrayList<>();
-
-        if (archiveNumber == null || archiveNumber.isEmpty()) {
-            return parts;
-        }
-
-        log.debug("开始解析档号: {}", archiveNumber);
-
-        // 【修复】统一处理多种分隔符：·、*、-
-        // 先用 - 分隔，然后对每个部分进一步处理 · 和 *
-        String[] mainParts = archiveNumber.split("-");
-
-        for (String part : mainParts) {
-            if (part.contains("·") || part.contains("*")) {
-                // 【修复】同时处理 · 和 * 分隔符
-                // 将 · 替换为 * 后统一处理
-                String normalizedPart = part.replace("·", "*");
-                String[] subParts = normalizedPart.split("\\*");  // 转义 * 字符
-                for (String subPart : subParts) {
-                    if (!subPart.isEmpty()) {
-                        parts.add(subPart);
-                        log.debug("添加档号部分: {}", subPart);
-                    }
-                }
-            } else {
-                if (!part.isEmpty()) {
-                    parts.add(part);
-                    log.debug("添加档号部分: {}", part);
-                }
-            }
-        }
-
+        // 分段口径集中在 ArchiveNumbers，避免与排序/判定处各写一份
+        List<String> parts = ArchiveNumbers.parts(archiveNumber);
         log.debug("档号解析结果: {} -> {}", archiveNumber, parts);
         return parts;
     }

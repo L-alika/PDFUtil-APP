@@ -377,8 +377,10 @@ public class MetadataService {
             case "DATE":
                 return parseDate(v) == null ? "日期格式应为 yyyy-MM-dd: " + v : null;
             case "NUMBER":
-                try { Double.parseDouble(v); return null; }
-                catch (NumberFormatException e) { return "不是数字: " + v; }
+                try {
+                    // parseDouble 接受 NaN/Infinity 字面量，元数据数字必须有限
+                    return Double.isFinite(Double.parseDouble(v)) ? null : "不是数字: " + v;
+                } catch (NumberFormatException e) { return "不是数字: " + v; }
             case "ENUM":
                 return f.options != null && f.options.contains(v) ? null : "不在枚举选项内: " + v;
             default:
